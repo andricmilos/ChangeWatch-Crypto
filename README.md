@@ -2,6 +2,8 @@
 
 Real-time cryptocurrency market monitor built with FastAPI, using public Binance market data.
 
+See [CHANGELOG.md](CHANGELOG.md) for what changed in each version.
+
 ## Price alerts
 
 An alert ("BTC/EUR above 100,000") is checked on every fresh ticker price and fires exactly
