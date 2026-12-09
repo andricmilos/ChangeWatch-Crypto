@@ -6,6 +6,7 @@ from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -166,6 +167,10 @@ app = FastAPI(
 )
 app.add_middleware(RequestTimingMiddleware)
 app.add_middleware(NoStoreLiveDataMiddleware)
+# Added last, so it is the outermost layer: it compresses the response after the other
+# middleware set their headers, and Server-Timing measures the app, not the compression.
+# Below 1000 bytes (e.g. /health) the gzip header and CPU cost outweigh the saving.
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 app.include_router(market_router)
 app.include_router(convert_router)
 app.include_router(history_router)

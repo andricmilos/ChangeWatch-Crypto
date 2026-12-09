@@ -368,3 +368,32 @@ def test_candles_endpoint_rejects_invalid_params(api_client, query):
 
 def test_candles_endpoint_unknown_symbol_returns_404(api_client):
     assert api_client.get("/api/markets/DOGEEUR/candles").status_code == 404
+
+
+def test_candles_endpoint_is_gzipped_when_client_accepts_it(api_client):
+    response = api_client.get(
+        "/api/markets/BTCEUR/candles?interval=15m&limit=50",
+        headers={"Accept-Encoding": "gzip"},
+    )
+
+    assert response.status_code == 200
+    assert response.headers["Content-Encoding"] == "gzip"
+    assert "Accept-Encoding" in response.headers["Vary"]
+    # Added inside the gzip layer, so it must survive compression.
+    assert "Server-Timing" in response.headers
+    # httpx decompresses the body, so this checks the JSON is intact after the round trip.
+    body = response.json()
+    assert len(body) == 50
+    assert body[0]["close"] == "72416.85000000"
+
+
+def test_candles_endpoint_is_not_gzipped_without_accept_encoding(api_client):
+    # httpx sends "Accept-Encoding: gzip, deflate" by default; "identity" asks for none.
+    response = api_client.get(
+        "/api/markets/BTCEUR/candles?interval=15m&limit=50",
+        headers={"Accept-Encoding": "identity"},
+    )
+
+    assert response.status_code == 200
+    assert "Content-Encoding" not in response.headers
+    assert len(response.json()) == 50

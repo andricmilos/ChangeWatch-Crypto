@@ -174,6 +174,14 @@ def test_app_live_data_responses_are_not_stored(client, path):
     assert response.headers["Cache-Control"] == "no-store"
 
 
+def test_small_response_is_not_gzipped(client):
+    response = client.get("/health", headers={"Accept-Encoding": "gzip"})
+
+    assert response.status_code == 200
+    assert "Content-Encoding" not in response.headers
+    assert response.headers["Cache-Control"] == "no-store"
+
+
 def test_app_static_file_is_not_marked_no_store(client):
     response = client.get("/static/css/style.css")
 
