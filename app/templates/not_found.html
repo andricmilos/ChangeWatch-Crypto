@@ -1,0 +1,17 @@
+{% extends "base.html" %}
+
+{% block title %}{{ heading }} · ChangeWatch{% endblock %}
+
+{# Nothing live to show on a missing page, so no connection status either. #}
+{% block topbar_status %}{% endblock %}
+{% block banners %}{% endblock %}
+
+{% block content %}
+  <main class="layout">
+    <section class="panel">
+      <p><a class="back-link" href="/">{{ back_text }}</a></p>
+      <h2>{{ heading }}</h2>
+      {% if message %}<p>{{ message }}</p>{% endif %}
+    </section>
+  </main>
+{% endblock %}

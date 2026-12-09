@@ -1,15 +1,19 @@
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager, suppress
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
 from fastapi import Depends, FastAPI, Request
+from fastapi.exception_handlers import (
+    http_exception_handler as default_http_exception_handler,
+)
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app import __version__
 from app.api.dependencies import get_market_service, parse_symbol
@@ -26,6 +30,7 @@ from app.api.routes_watchlist import router as watchlist_router
 from app.config import get_settings, settings_summary
 from app.database import SessionLocal, init_db
 from app.middleware import NoStoreLiveDataMiddleware, RequestTimingMiddleware
+from app.schemas.error import ErrorResponse
 from app.schemas.orderbook import OrderBookSnapshot
 from app.services.alert_service import AlertService
 from app.services.candle_service import CandleService
@@ -193,6 +198,31 @@ async def exchange_unavailable_handler(
     return JSONResponse(status_code=503, content={"detail": "Berza trenutno nije dostupna"})
 
 
+@app.exception_handler(StarletteHTTPException)
+async def http_exception_handler(request: Request, exc: StarletteHTTPException) -> Response:
+    is_api = request.url.path.startswith("/api/")
+    # The router raises 404 before any endpoint is chosen; a route's own 404 (e.g. an
+    # unknown symbol) has an endpoint and keeps its message.
+    route_missing = exc.status_code == 404 and "endpoint" not in request.scope
+    if route_missing and not is_api:
+        return render_not_found(
+            request, heading="Stranica ne postoji", back_text="← Nazad na dashboard"
+        )
+    if route_missing:
+        return error_response(404, "Nepostojeća API adresa")
+    # Only the router raises 405, and it already lists the allowed methods in Allow.
+    if exc.status_code == 405 and is_api:
+        return error_response(405, "Metoda nije dozvoljena", exc.headers)
+    return await default_http_exception_handler(request, exc)
+
+
+def error_response(
+    status_code: int, detail: str, headers: Mapping[str, str] | None = None
+) -> JSONResponse:
+    body = ErrorResponse(detail=detail).model_dump()
+    return JSONResponse(status_code=status_code, content=body, headers=headers)
+
+
 @app.exception_handler(Exception)
 async def unexpected_error_handler(request: Request, exc: Exception) -> JSONResponse:
     # The full trace goes to the log only; the response must not reveal code or paths.
@@ -205,6 +235,13 @@ app.mount("/static", StaticFiles(directory="app/static"), name="static")
 templates = Jinja2Templates(directory="app/templates")
 
 MarketService = Annotated[MarketDataService, Depends(get_market_service)]
+
+
+def render_not_found(
+    request: Request, *, heading: str, back_text: str, message: str | None = None
+) -> HTMLResponse:
+    context = {"heading": heading, "message": message, "back_text": back_text}
+    return templates.TemplateResponse(request, "not_found.html", context, status_code=404)
 
 
 @app.get("/", response_class=HTMLResponse, include_in_schema=False)
@@ -224,8 +261,11 @@ async def dashboard(request: Request, service: MarketService) -> HTMLResponse:
 async def pair_page(request: Request, symbol: str, service: MarketService) -> Response:
     normalized = parse_symbol(symbol, service.settings.supported_symbols)
     if normalized is None:
-        return templates.TemplateResponse(
-            request, "pair.html", {"pair": None, "requested": symbol}, status_code=404
+        return render_not_found(
+            request,
+            heading="Par ne postoji",
+            message=f"Par „{symbol}” nije među podržanim parovima.",
+            back_text="← Svi parovi",
         )
     if symbol != normalized:
         # One address per pair, so links and bookmarks all point to /pair/BTCEUR.

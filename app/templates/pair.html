@@ -1,14 +1,9 @@
 {% extends "base.html" %}
 
-{% block title %}{% if pair %}{{ pair.display_symbol }}{% else %}Par ne postoji{% endif %} · ChangeWatch{% endblock %}
-
-{# Nothing live to show for an unknown pair, so no connection status either. #}
-{% block topbar_status %}{% if pair %}{{ super() }}{% endif %}{% endblock %}
-{% block banners %}{% if pair %}{{ super() }}{% endif %}{% endblock %}
+{% block title %}{{ pair.display_symbol }} · ChangeWatch{% endblock %}
 
 {% block content %}
-  <main class="layout{% if pair %} pair-page{% endif %}">
-    {% if pair %}
+  <main class="layout pair-page">
     <section class="panel pair-header" aria-labelledby="pair-name">
       <a class="back-link" href="/">← Svi parovi</a>
       <div class="pair-title">
@@ -94,21 +89,12 @@
       <p class="pair-note-time note-muted" hidden></p>
       {% include "partials/pair_meta_panel.html" %}
     </section>
-    {% else %}
-    <section class="panel">
-      <p><a class="back-link" href="/">← Svi parovi</a></p>
-      <h2>Par ne postoji</h2>
-      <p>Par „{{ requested }}” nije među podržanim parovima.</p>
-    </section>
-    {% endif %}
   </main>
 {% endblock %}
 
 {% block scripts %}
-  {% if pair %}
   {% include "partials/live_scripts.html" %}
   <script src="https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js"></script>
   <script src="/static/js/pairmeta.js"></script>
   <script src="/static/js/pair.js"></script>
-  {% endif %}
 {% endblock %}
