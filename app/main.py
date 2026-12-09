@@ -259,6 +259,8 @@ async def health(service: MarketService) -> dict[str, Any]:
     # does not fix a Binance outage. "degraded" says the server runs without live data.
     return {
         "status": "ok" if client.status == "connected" else "degraded",
+        # Pages compare it after a reconnect to offer a reload when a new release is live.
+        "version": __version__,
         "exchange_connection": client.status,
         "seconds_since_last_message": seconds_since_last_message,
     }

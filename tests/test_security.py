@@ -10,6 +10,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 from starlette.websockets import WebSocketDisconnect
 
+from app import __version__
 from app.api.dependencies import (
     get_alert_service,
     get_candle_service,
@@ -274,6 +275,7 @@ def test_health_while_reconnecting_is_still_200(client, market_service):
     assert response.status_code == 200
     assert response.json() == {
         "status": "degraded",
+        "version": __version__,
         "exchange_connection": "reconnecting",
         "seconds_since_last_message": None,
     }

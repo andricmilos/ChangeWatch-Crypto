@@ -385,6 +385,7 @@ async def test_failed_browser_send_is_counted(stats, manager):
 def test_health_stays_small(client):
     assert set(client.get("/health").json()) == {
         "status",
+        "version",
         "exchange_connection",
         "seconds_since_last_message",
     }
