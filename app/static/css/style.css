@@ -315,6 +315,21 @@ h2 {
   }
 }
 
+/* "Reduce motion" in the OS: a change is pointed at only by a short text colour change, which
+   format.js adds as .flash-text and removes again. !important because price cells get their
+   colour from more specific rules (order book sides, spread). */
+@media (prefers-reduced-motion: reduce) {
+  .flash,
+  .flash-text {
+    animation: none;
+    transition: none;
+  }
+
+  .flash-text {
+    color: var(--yellow) !important;
+  }
+}
+
 .is-stale,
 .is-stale .positive,
 .is-stale .negative,

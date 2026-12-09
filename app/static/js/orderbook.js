@@ -83,6 +83,10 @@ const orderBookPanel = (() => {
   // ---------- Rendering ----------
 
   function highlight(element) {
+    if (reducedMotion.matches) {
+      flashText(element);
+      return;
+    }
     // The Web Animations API restarts cleanly every second without forcing a reflow per cell.
     if (typeof element.animate !== "function") return;
     element.animate([{ backgroundColor: HIGHLIGHT_COLOR }, { backgroundColor: "transparent" }], {

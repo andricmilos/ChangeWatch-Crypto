@@ -153,12 +153,38 @@ function setCell(container, field, text, signValue) {
   return changed ? cell : null;
 }
 
+// Read on every call, so turning "Reduce motion" on or off applies without a reload.
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+const TEXT_FLASH_MS = 600;
+const textFlashTimers = new WeakMap();
+
+// Points at a changed value: a fading background, or with reduced motion only a short text
+// colour change.
 function flash(element) {
+  if (reducedMotion.matches) {
+    flashText(element);
+    return;
+  }
   element.classList.remove("flash");
   // Reading offsetWidth restarts the animation when prices change faster than 600 ms.
   void element.offsetWidth;
   element.classList.add("flash");
 }
+
+function flashText(element) {
+  clearTimeout(textFlashTimers.get(element));
+  element.classList.add("flash-text");
+  textFlashTimers.set(
+    element,
+    setTimeout(() => element.classList.remove("flash-text"), TEXT_FLASH_MS),
+  );
+}
+
+// A highlight started just before the setting was turned on stops at once instead of finishing.
+reducedMotion.addEventListener("change", (event) => {
+  if (!event.matches) return;
+  for (const animation of document.getAnimations()) animation.cancel();
+});
 
 // ---------- Precision ----------
 
