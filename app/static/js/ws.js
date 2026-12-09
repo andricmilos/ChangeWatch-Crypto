@@ -3,7 +3,9 @@
 // The /ws/market connection shared by the dashboard and the pair page.
 // - one socket per page, reconnected with exponential backoff after every close;
 // - owns the connection state and the parts of base.html that show it: the indicator, the
-//   favicon, the two banners and "Poslednje ažuriranje";
+//   favicon, the banners and "Poslednje ažuriranje";
+// - after a reconnect, compares the server's version with the one the page was loaded from
+//   and offers a reload (never reloads by itself: the user may be typing);
 // - every message goes to the page's onMessage after the connection state has taken it into
 //   account, so the page sees a status change before the data that follows it;
 // - the page decides what is fresh per market with freshness(market).
@@ -19,6 +21,9 @@ const marketSocket = (() => {
     lastUpdate: document.getElementById("last-update"),
     serverBanner: document.getElementById("banner-server"),
     exchangeBanner: document.getElementById("banner-exchange"),
+    versionBanner: document.getElementById("banner-version"),
+    versionReload: document.getElementById("banner-version-reload"),
+    versionClose: document.getElementById("banner-version-close"),
     favicon: document.getElementById("favicon"),
   };
 
@@ -34,6 +39,13 @@ const marketSocket = (() => {
     reconnectDelayMs: RECONNECT_INITIAL_DELAY_MS,
     lastUpdateMs: null,
     handlers: null,
+    // Version of the code running in this page, from /health; null until it is known.
+    loadedVersion: null,
+    // The newer version the banner offers, and the one the user closed it for: only a
+    // version after that one shows the banner again.
+    availableVersion: null,
+    dismissedVersion: null,
+    openedBefore: false,
   };
 
   function inRestFallback() {
@@ -167,6 +179,42 @@ const marketSocket = (() => {
     }
   }
 
+  async function fetchServerVersion() {
+    try {
+      const response = await fetch("/health", { cache: "no-store" });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const { version } = await response.json();
+      return typeof version === "string" ? version : null;
+    } catch (error) {
+      console.warn("Cannot read the server version from /health", error);
+      return null;
+    }
+  }
+
+  async function checkServerVersion() {
+    const version = await fetchServerVersion();
+    if (version === null) return;
+    // The first answer is the version this page was loaded with.
+    if (state.loadedVersion === null) {
+      state.loadedVersion = version;
+      return;
+    }
+    if (version === state.loadedVersion || version === state.dismissedVersion) return;
+    state.availableVersion = version;
+    elements.versionBanner.hidden = false;
+  }
+
+  function setUpVersionBanner() {
+    // The pair page of an unknown symbol has no banners.
+    if (!elements.versionBanner) return;
+    elements.versionReload.addEventListener("click", () => location.reload());
+    elements.versionClose.addEventListener("click", () => {
+      elements.versionBanner.hidden = true;
+      state.dismissedVersion = state.availableVersion;
+    });
+    checkServerVersion();
+  }
+
   function connect() {
     const protocol = location.protocol === "https:" ? "wss:" : "ws:";
     const socket = new WebSocket(`${protocol}//${location.host}/ws/market`);
@@ -175,6 +223,8 @@ const marketSocket = (() => {
       state.socketState = "open";
       state.reconnectDelayMs = RECONNECT_INITIAL_DELAY_MS;
       elements.serverBanner.hidden = true;
+      if (state.openedBefore && elements.versionBanner) checkServerVersion();
+      state.openedBefore = true;
       renderIndicator();
       state.handlers.onOpen?.((payload) => {
         if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(payload));
@@ -211,6 +261,7 @@ const marketSocket = (() => {
     state.handlers = handlers;
     renderIndicator();
     setInterval(renderLastUpdate, 1000);
+    setUpVersionBanner();
     connect();
   }
 

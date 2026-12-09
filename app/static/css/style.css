@@ -109,6 +109,32 @@ h2 {
   color: #1b1300;
 }
 
+/* "Nova verzija": reload button next to the text, close button on the far right. */
+.banner-blue {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  background: #1f2a3d;
+  border-bottom: 1px solid #58a6ff;
+  color: var(--text);
+}
+
+.banner-button,
+.banner-close {
+  padding: 3px 12px;
+  background: transparent;
+  color: inherit;
+  border: 1px solid #58a6ff;
+  border-radius: 6px;
+  cursor: pointer;
+  font: inherit;
+}
+
+.banner-close {
+  margin-left: auto;
+  border-color: transparent;
+}
+
 /* Layout */
 
 .layout {

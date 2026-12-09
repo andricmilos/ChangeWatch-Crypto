@@ -24,6 +24,11 @@
   </header>
 
   {% block banners %}
+  <div id="banner-version" class="banner banner-blue" role="status" hidden>
+    <span>Dostupna je nova verzija aplikacije.</span>
+    <button type="button" id="banner-version-reload" class="banner-button">Osveži</button>
+    <button type="button" id="banner-version-close" class="banner-close" aria-label="Zatvori">✕</button>
+  </div>
   <div id="banner-server" class="banner banner-red" role="alert" hidden>
     Veza sa serverom je prekinuta — prikazane cene nisu aktuelne
   </div>
