@@ -1,18 +1,18 @@
 <section class="panel panel-orderbook">
   <div class="panel-header">
-    <h2>Knjiga naloga <span id="orderbook-symbol" class="chart-symbol">—</span></h2>
+    <h2>Knjiga naloga <span id="orderbook-symbol" class="chart-symbol">—</span> <span data-glossary="orderbook"></span></h2>
     <button type="button" id="orderbook-toggle" class="toggle orderbook-toggle"
             aria-pressed="true">Knjiga naloga</button>
   </div>
   <div class="orderbook-wrap">
     <p id="orderbook-message" class="orderbook-message">Učitavanje…</p>
-    <div id="orderbook-stale" class="orderbook-stale" role="status" hidden>Zastarelo</div>
+    <div id="orderbook-stale" class="orderbook-stale" hidden><span role="status">Zastarelo</span> <span data-glossary="orderbookStale"></span></div>
     <table id="orderbook-table" class="orderbook" hidden>
       <thead>
         <tr>
           <th class="num">Cena</th>
           <th class="num">Količina</th>
-          <th class="num">Ukupno</th>
+          <th class="num">Ukupno <span data-glossary="orderbookTotal"></span></th>
         </tr>
       </thead>
       <tbody id="orderbook-asks" class="orderbook-side orderbook-asks">
@@ -28,7 +28,7 @@
       <tbody class="orderbook-mid">
         <tr>
           <td class="num" id="orderbook-mid-price">—</td>
-          <td colspan="2" class="num" id="orderbook-spread">Spread —</td>
+          <td colspan="2" class="num"><span id="orderbook-spread">Spread —</span> <span data-glossary="spread"></span></td>
         </tr>
       </tbody>
       <tbody id="orderbook-bids" class="orderbook-side orderbook-bids">
@@ -48,7 +48,7 @@
       <span id="imbalance-buyers" class="imbalance-buyers"></span>
       <span id="imbalance-sellers" class="imbalance-sellers"></span>
     </div>
-    <p id="imbalance-label" class="imbalance-label">—</p>
+    <p class="imbalance-label"><span id="imbalance-label">—</span> <span data-glossary="imbalance"></span></p>
   </div>
   <p class="chart-note">Klikni na cenu da je upišeš kao ciljnu cenu novog alerta.</p>
 </section>

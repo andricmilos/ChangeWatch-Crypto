@@ -134,7 +134,8 @@ def test_dashboard_has_orderbook_panel(client):
     assert "Učitavanje…" in panel
     assert "Zastarelo" in panel
     for column in ["Cena", "Količina", "Ukupno"]:
-        assert f'<th class="num">{column}</th>' in panel
+        # A header may also hold a glossary "ⓘ" slot after its label.
+        assert f'<th class="num">{column}' in panel
     asks = panel[panel.index('id="orderbook-asks"') : panel.index("orderbook-mid")]
     bids = panel[panel.index('id="orderbook-bids"') :]
     assert asks.count('class="orderbook-price"') == 10

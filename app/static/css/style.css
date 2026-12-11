@@ -1227,6 +1227,83 @@ button.tag-chip[aria-pressed="true"] {
   color: var(--yellow);
 }
 
+/* Glossary "ⓘ" buttons (glossary.js). The explanation is fixed to the viewport, so table
+   scroll containers cannot clip it. */
+
+.glossary-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  margin-left: 2px;
+  vertical-align: middle;
+  background: none;
+  border: 0;
+  border-radius: 50%;
+  color: var(--muted);
+  font: inherit;
+  font-size: 13px;
+  line-height: 1;
+  font-weight: 400;
+  cursor: help;
+  position: relative;
+}
+
+/* A bigger hit area for fingers without making the icon itself bigger. Only on touch screens,
+   where it would otherwise not cover the neighbouring sort button for a mouse. */
+@media (pointer: coarse) {
+  .glossary-button::before {
+    content: "";
+    position: absolute;
+    inset: -8px;
+  }
+}
+
+.glossary-button:hover,
+.glossary-button[aria-expanded="true"] {
+  color: var(--text);
+}
+
+.glossary-button:focus-visible {
+  outline: 2px solid #58a6ff;
+  outline-offset: 1px;
+}
+
+/* The stale badge lets clicks through to the book; its "ⓘ" must still be clickable. */
+.orderbook-stale .glossary-button {
+  color: inherit;
+  pointer-events: auto;
+}
+
+.glossary-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.glossary-tip[hidden] {
+  display: none;
+}
+
+.glossary-tip {
+  position: fixed;
+  z-index: 20;
+  max-width: min(280px, calc(100vw - 16px));
+  padding: 8px 10px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  box-shadow: 0 8px 24px rgba(1, 4, 9, 0.6);
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.4;
+  text-align: left;
+  white-space: normal;
+}
+
 /* Narrow screens */
 
 @media (max-width: 900px) {
