@@ -11,12 +11,12 @@ logger = logging.getLogger(__name__)
 SLOW_REQUEST_MS = 500
 # Polled by the deploy platform and fetched on every page load; logging them would bury
 # the requests worth reading.
-QUIET_PATHS = ("/health",)
+QUIET_PATHS = ("/health", "/ready")
 QUIET_PREFIXES = ("/static/",)
 # Responses that show the current state: a cached copy would show a stale price. Candles
 # (/api/markets/{symbol}/candles) are history and /static files never change, so neither matches.
 LIVE_DATA_PATH = re.compile(
-    r"^/health$|^/api/status$|^/api/convert$|^/api/markets(/[^/]+(/orderbook)?)?$"
+    r"^/health$|^/ready$|^/api/status$|^/api/convert$|^/api/markets(/[^/]+(/orderbook)?)?$"
     r"|^/api/pairs/[^/]+/summary$"
 )
 

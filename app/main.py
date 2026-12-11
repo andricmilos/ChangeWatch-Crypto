@@ -13,6 +13,8 @@ from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncSession
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from app import __version__
@@ -28,7 +30,7 @@ from app.api.routes_pairs import pairs_router, tags_router
 from app.api.routes_status import router as status_router
 from app.api.routes_watchlist import router as watchlist_router
 from app.config import get_settings, settings_summary
-from app.database import SessionLocal, init_db
+from app.database import SessionLocal, get_session, init_db
 from app.middleware import NoStoreLiveDataMiddleware, RequestTimingMiddleware
 from app.schemas.error import ErrorResponse
 from app.schemas.orderbook import OrderBookSnapshot
@@ -304,3 +306,52 @@ async def health(service: MarketService) -> dict[str, Any]:
         "exchange_connection": client.status,
         "seconds_since_last_message": seconds_since_last_message,
     }
+
+
+READY_DATABASE_TIMEOUT_SECONDS = 2.0
+
+
+# Readiness, unlike /health: 503 tells the platform to send no traffic here until both the
+# database and Binance data are usable. It reads only existing state, so a probe never
+# opens a Binance connection or spends REST weight.
+@app.get("/ready", include_in_schema=False)
+async def ready(
+    service: MarketService, session: Annotated[AsyncSession, Depends(get_session)]
+) -> JSONResponse:
+    checks = {
+        "database": await check_database(session),
+        "exchange": check_exchange(service),
+    }
+    is_ready = all(check["ok"] for check in checks.values())
+    return JSONResponse(
+        status_code=200 if is_ready else 503, content={"ready": is_ready, "checks": checks}
+    )
+
+
+async def check_database(session: AsyncSession) -> dict[str, Any]:
+    try:
+        await asyncio.wait_for(session.execute(text("SELECT 1")), READY_DATABASE_TIMEOUT_SECONDS)
+    except TimeoutError:
+        logger.warning(
+            "Readiness: database did not answer in %.0f s", READY_DATABASE_TIMEOUT_SECONDS
+        )
+        return {"ok": False, "reason": "Baza nije odgovorila na vreme"}
+    except Exception:
+        # Any failure makes the database unusable; the trace goes to the log only.
+        logger.warning("Readiness: database check failed", exc_info=True)
+        return {"ok": False, "reason": "Upit ka bazi nije uspeo"}
+    return {"ok": True}
+
+
+def check_exchange(service: MarketDataService) -> dict[str, Any]:
+    status = service.client.status
+    result: dict[str, Any] = {
+        "ok": True,
+        "exchange_connection": status,
+        "price_source": service.price_source,
+    }
+    # Fresh REST fallback prices count: the app stays useful while the stream is down.
+    if status != "connected" and not service.data_is_fresh():
+        result["ok"] = False
+        result["reason"] = "Veza sa Binance-om je prekinuta, a podaci su zastareli"
+    return result

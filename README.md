@@ -159,3 +159,17 @@ pytest
 ruff check .
 mypy
 ```
+
+## Deploy: health and readiness checks
+
+Point the platform's two probes at different addresses:
+
+| Probe | Address | Answers | Platform action |
+|---|---|---|---|
+| Liveness | `GET /health` | Always 200 while the process runs; `status: "degraded"` without a Binance connection | Restart the container only when this stops answering |
+| Readiness | `GET /ready` | 200 when the database answers `SELECT 1` within 2 s and Binance data is usable (stream connected, or fresh REST fallback prices); otherwise 503 | Stop sending traffic to the instance until it is 200 again |
+
+Do not use `/ready` as the liveness probe: a Binance outage would then restart the
+container in a loop, and a restart does not fix it. `/ready` reads only state the app
+already has, so frequent probes never open a Binance connection or call Binance REST.
+Both answer with `Cache-Control: no-store` and are not rate limited.

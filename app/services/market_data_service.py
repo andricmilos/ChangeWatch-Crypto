@@ -190,20 +190,23 @@ class MarketDataService:
         # Binance only sends a ticker when something changes, so a quiet pair (e.g. ADAEUR,
         # minutes between trades) can go long without a message while its price is still
         # current. Freshness therefore follows the shared connection (any stream), not the
-        # last message for this one pair. While the stream is down, a successful REST
-        # fallback round plays the same role as a stream message.
+        # last message for this one pair.
+        return "live" if self.data_is_fresh(now) else "stale"
+
+    def data_is_fresh(self, now: datetime | None = None) -> bool:
+        """Whether data arrived within `stale_after_seconds`, over the stream or REST fallback."""
+        # While the stream is down, a successful REST fallback round plays the same role
+        # as a stream message.
         if self.client.status == "connected":
             last_message_at = self.client.last_message_at
         elif self.price_source == "rest":
             last_message_at = self._rest_polled_at
         else:
-            return "stale"
+            return False
         if last_message_at is None:
-            return "stale"
+            return False
         age = (now or datetime.now(UTC)) - last_message_at
-        if age.total_seconds() > self.settings.stale_after_seconds:
-            return "stale"
-        return "live"
+        return age.total_seconds() <= self.settings.stale_after_seconds
 
     def snapshot(self, now: datetime | None = None) -> dict[str, Any]:
         markets = [
