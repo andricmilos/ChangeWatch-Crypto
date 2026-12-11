@@ -199,6 +199,28 @@ h2 {
   font-variant-numeric: tabular-nums;
 }
 
+.card-spark {
+  display: block;
+  width: 100%;
+  height: 32px;
+  margin-top: 8px;
+}
+
+.card-spark polyline {
+  fill: none;
+  stroke-width: 1.5;
+  stroke-linejoin: round;
+  stroke-linecap: round;
+}
+
+.card-spark.is-up polyline {
+  stroke: var(--green);
+}
+
+.card-spark.is-down polyline {
+  stroke: var(--red);
+}
+
 /* Market table */
 
 .search {

@@ -104,6 +104,7 @@ function renderRow(market) {
       market.price_change_percent,
     );
     if (priceChanged && cardPrice) flash(cardPrice);
+    overviewSparklines.setLivePrice(market.symbol, market.last_price);
   }
 
   renderWatchlistPrice(market.symbol);
@@ -696,6 +697,7 @@ applyChartUrl();
 loadSort();
 renderSortHeaders();
 pairMetaPanel.init({ rows, displaySymbol, onFilterChange: applyFilter });
+overviewSparklines.init(cards);
 loadWatchlist();
 loadMarketMeta();
 marketSocket.start({
