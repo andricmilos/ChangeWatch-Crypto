@@ -12,20 +12,33 @@ from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any, cast
 
 from pydantic import BaseModel
-from sqlalchemy import delete, select
+from sqlalchemy import delete, func, select, update
+from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
-from app.models.paper import ACCOUNT_ID, EquitySnapshot, Position, Trade, VirtualAccount
+from app.models.paper import (
+    ACCOUNT_ID,
+    EquitySnapshot,
+    LimitOrder,
+    Position,
+    Trade,
+    VirtualAccount,
+)
 from app.schemas.convert import PriceType
+from app.schemas.market import MarketTicker
 from app.schemas.paper import (
     AccountView,
+    LimitOrderOut,
+    LimitOrderResult,
     MarketOrderResult,
     OrderPreview,
     PaperConfig,
     PositionView,
+    PriceSource,
     Side,
     TradeOut,
 )
@@ -44,6 +57,12 @@ SNAPSHOT_INTERVAL_SECONDS = 5 * 60
 SNAPSHOT_RETENTION_MS = 90 * 24 * 60 * 60 * 1000
 # Price ticks refresh the browsers' valuation at most this often.
 VALUATION_INTERVAL_SECONDS = 1.0
+MAX_OPEN_LIMIT_ORDERS = 20
+TOO_MANY_LIMIT_ORDERS = f"Najviše {MAX_OPEN_LIMIT_ORDERS} otvorenih limit naloga"
+LIMIT_ORDER_NOT_FOUND = "Limit nalog ne postoji"
+LIMIT_ORDER_NOT_OPEN = "Limit nalog više nije otvoren"
+# Limit price decimals while the pair's metadata is not loaded yet (SPEC 17.4).
+DEFAULT_PRICE_DECIMALS = 8
 
 
 def now_ms() -> int:
@@ -65,7 +84,7 @@ class OrderRequest:
 class Quote:
     request: OrderRequest
     price: Decimal
-    price_source: PriceType
+    price_source: PriceSource
     fill: BuyFill | SellFill
 
     @property
@@ -79,8 +98,15 @@ class Quote:
         return self.fill.realized_pnl if isinstance(self.fill, SellFill) else None
 
 
+@dataclass(frozen=True)
+class LimitFill:
+    order: LimitOrderOut
+    trade: TradeOut
+    account: AccountView
+
+
 class PaperTradingService:
-    """The one shared virtual account: market orders, positions, history and reset."""
+    """The one shared virtual account: market and limit orders, positions, history and reset."""
 
     def __init__(
         self,
@@ -107,6 +133,9 @@ class PaperTradingService:
         self._lock = asyncio.Lock()
         # Pairs with a position, so a price tick of any other pair costs nothing.
         self._held: set[str] = set()
+        # symbol -> open limit orders, oldest first; kept in memory so a tick never has to
+        # read the database (like alerts).
+        self._open_orders: dict[str, list[LimitOrder]] = {}
         self._valuation_due = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
 
@@ -123,10 +152,22 @@ class PaperTradingService:
         )
 
     async def ensure_account(self) -> None:
-        """Creates the shared account at startup if it does not exist yet."""
+        """Creates the shared account at startup if it does not exist yet and loads the open
+        limit orders."""
         async with self.session_factory() as session, session.begin():
             await self._load_account(session)
             self._held = {p.symbol for p in await self._load_positions(session)}
+            query = (
+                select(LimitOrder)
+                .where(LimitOrder.account_id == ACCOUNT_ID, LimitOrder.status == "open")
+                .order_by(LimitOrder.id)
+            )
+            self._open_orders = {}
+            for order in await session.scalars(query):
+                self._open_orders.setdefault(order.symbol, []).append(order)
+
+    def open_limit_orders(self, symbol: str) -> list[LimitOrder]:
+        return list(self._open_orders.get(symbol, []))
 
     # ---------- Background tasks ----------
 
@@ -270,6 +311,12 @@ class PaperTradingService:
             async with self.session_factory() as session:
                 async with session.begin():
                     account = await self._load_account(session)
+                    # Kept as history, but nothing stays reserved for them any more.
+                    await session.execute(
+                        update(LimitOrder)
+                        .where(LimitOrder.account_id == ACCOUNT_ID, LimitOrder.status == "open")
+                        .values(status="cancelled", cancelled_at=datetime.now(UTC))
+                    )
                     await session.execute(delete(Trade).where(Trade.account_id == ACCOUNT_ID))
                     await session.execute(delete(Position).where(Position.account_id == ACCOUNT_ID))
                     await session.execute(
@@ -283,10 +330,216 @@ class PaperTradingService:
                     account.reset_count += 1
                 view = await self._account_view(session)
             self._held = set()
+            self._open_orders = {}
             await self._broadcast("paper_reset", view)
             await self._broadcast("paper_account_updated", view)
         logger.info("Virtual account reset to %s EUR", view.starting_balance)
         return view
+
+    # ---------- Limit orders ----------
+
+    async def place_limit_order(
+        self, request: OrderRequest, limit_price: Decimal
+    ) -> LimitOrderResult:
+        """Stores an open limit order and reserves its cash (buy) or quantity (sell)."""
+        self._require_enabled()
+        async with self._lock:
+            async with self.session_factory() as session:
+                async with session.begin():
+                    open_count = await session.scalar(
+                        select(func.count())
+                        .select_from(LimitOrder)
+                        .where(LimitOrder.account_id == ACCOUNT_ID, LimitOrder.status == "open")
+                    )
+                    if (open_count or 0) >= MAX_OPEN_LIMIT_ORDERS:
+                        raise OrderRejected(400, TOO_MANY_LIMIT_ORDERS)
+                    account = await self._load_account(session)
+                    position = await self._load_position(session, request.symbol)
+                    order = self._new_limit_order(request, limit_price, account, position)
+                    session.add(order)
+                    await session.flush()
+                    view = await self._account_view(session)
+                result = LimitOrderResult(order=LimitOrderOut.model_validate(order), account=view)
+            self._open_orders.setdefault(order.symbol, []).append(order)
+            await self._broadcast("paper_limit_order_updated", result.order)
+            await self._broadcast("paper_account_updated", result.account)
+        logger.info(
+            "Virtual limit %s %s %s at %s placed (order %s)",
+            order.side,
+            order.quantity,
+            order.symbol,
+            order.limit_price,
+            order.id,
+        )
+        return result
+
+    async def cancel_limit_order(self, order_id: int) -> LimitOrderResult:
+        """Cancels an open limit order and frees what it reserved."""
+        self._require_enabled()
+        async with self._lock:
+            async with self.session_factory() as session:
+                async with session.begin():
+                    order = await session.get(LimitOrder, order_id)
+                    if order is None or order.account_id != ACCOUNT_ID:
+                        raise OrderRejected(404, LIMIT_ORDER_NOT_FOUND)
+                    if order.status != "open":
+                        raise OrderRejected(409, LIMIT_ORDER_NOT_OPEN)
+                    account = await self._load_account(session)
+                    position = await self._load_position(session, order.symbol)
+                    _release(order, account, position)
+                    order.status = "cancelled"
+                    order.cancelled_at = datetime.now(UTC)
+                    view = await self._account_view(session)
+                result = LimitOrderResult(order=LimitOrderOut.model_validate(order), account=view)
+            self._forget(order.symbol, order.id)
+            await self._broadcast("paper_limit_order_updated", result.order)
+            await self._broadcast("paper_account_updated", result.account)
+        logger.info("Virtual limit order %s cancelled", order_id)
+        return result
+
+    async def handle_limit_event(self, event: MarketEvent) -> None:
+        """MarketDataService subscriber ("keep_all", so even a short price spike is seen):
+        fills every open limit order of the pair whose price the ticker reached."""
+        if event["type"] != "ticker" or not self.settings.paper_trading_enabled:
+            return
+        ticker: MarketTicker = event["data"]
+        if not self._open_orders.get(ticker.symbol):
+            return
+        # A stale price never fills an order, as it never fires an alert.
+        if self.market_service.freshness(ticker.symbol) != "live":
+            return
+        for order in self.open_limit_orders(ticker.symbol):
+            _, price = pick_price(ticker, buying=order.side == "buy")
+            if paper_math.limit_reached(order.side, order.limit_price, price):
+                await self.fill_limit_order(order)
+
+    async def fill_limit_order(self, order: LimitOrder) -> LimitFill | None:
+        """Executes the order at its limit price, exactly once; None if it was not open."""
+        orders = self._open_orders.get(order.symbol, [])
+        if order not in orders:
+            return None
+        # Out of memory first, so the next tick does not try this order again.
+        orders.remove(order)
+        try:
+            return await self._fill(order)
+        except Exception:
+            # The transaction was rolled back, so the order is still open; the next tick
+            # tries again.
+            self._open_orders.setdefault(order.symbol, []).append(order)
+            raise
+
+    async def _fill(self, order: LimitOrder) -> LimitFill | None:
+        async with self._lock:
+            async with self.session_factory() as session:
+                async with session.begin():
+                    # The database decides: only one UPDATE can still see status = 'open'.
+                    claimed = cast(
+                        CursorResult[Any],
+                        await session.execute(
+                            update(LimitOrder)
+                            .where(LimitOrder.id == order.id, LimitOrder.status == "open")
+                            .values(status="filled", filled_at=datetime.now(UTC))
+                        ),
+                    )
+                    if claimed.rowcount == 0:
+                        return None
+                    stored = await session.get(LimitOrder, order.id, populate_existing=True)
+                    if stored is None:
+                        return None
+                    account = await self._load_account(session)
+                    position = await self._load_position(session, stored.symbol)
+                    _release(stored, account, position)
+                    quote = Quote(
+                        request=OrderRequest(
+                            symbol=stored.symbol, side=_side(stored.side), quantity=stored.quantity
+                        ),
+                        price=stored.limit_price,
+                        price_source="limit",
+                        fill=_limit_fill(stored, position),
+                    )
+                    trade = await self._apply(
+                        session, quote, account, position, limit_order_id=stored.id
+                    )
+                    stored.trade_id = trade.id
+                    view = await self._account_view(session)
+                    await self._add_snapshot(session, view)
+                result = LimitFill(
+                    order=LimitOrderOut.model_validate(stored),
+                    trade=TradeOut.model_validate(trade),
+                    account=view,
+                )
+            self._held = {p.symbol for p in view.positions}
+            await self._broadcast("paper_limit_order_updated", result.order)
+            await self._broadcast("paper_trade", result.trade)
+            await self._broadcast("paper_account_updated", result.account)
+        logger.info(
+            "Virtual limit %s %s %s filled at %s (order %s)",
+            stored.side,
+            stored.quantity,
+            stored.symbol,
+            stored.limit_price,
+            stored.id,
+        )
+        return result
+
+    def _new_limit_order(
+        self,
+        request: OrderRequest,
+        limit_price: Decimal,
+        account: VirtualAccount,
+        position: Position | None,
+    ) -> LimitOrder:
+        self._require_supported(request.symbol)
+        self._check_price_decimals(request.symbol, limit_price)
+        _, market_price = self._execution_price(request.symbol, request.side)
+        # It would fill on the next tick at a worse price than the market's: a market order.
+        if paper_math.limit_reached(request.side, limit_price, market_price):
+            raise OrderRejected(422, paper_math.LIMIT_ALREADY_REACHED)
+        fill = self._fill_at(request, limit_price, account, position)
+        reserved_eur = ZERO_EUR
+        if isinstance(fill, BuyFill):
+            reserved_eur = fill.total
+            account.reserved_cash += reserved_eur
+        elif position is not None:
+            position.reserved_quantity += fill.quantity
+        return LimitOrder(
+            account_id=ACCOUNT_ID,
+            symbol=request.symbol,
+            side=request.side,
+            limit_price=limit_price,
+            quantity=fill.quantity,
+            notional=fill.notional,
+            fee=fill.fee,
+            reserved_eur=reserved_eur,
+            status="open",
+        )
+
+    def _check_price_decimals(self, symbol: str, limit_price: Decimal) -> None:
+        decimals = None
+        if self.precision_service is not None:
+            decimals = self.precision_service.price_decimals(symbol)
+        if decimals is None:
+            decimals = DEFAULT_PRICE_DECIMALS
+        exponent = limit_price.normalize().as_tuple().exponent
+        if isinstance(exponent, int) and -exponent > decimals:
+            raise OrderRejected(422, f"Limit cena može imati najviše {decimals} decimala")
+
+    def _forget(self, symbol: str, order_id: int) -> None:
+        orders = self._open_orders.get(symbol, [])
+        self._open_orders[symbol] = [order for order in orders if order.id != order_id]
+
+    async def limit_orders(
+        self, status: str | None = "open", symbol: str | None = None, limit: int = 50
+    ) -> list[LimitOrder]:
+        """Newest first; status None lists every status."""
+        query = select(LimitOrder).where(LimitOrder.account_id == ACCOUNT_ID)
+        if status is not None:
+            query = query.where(LimitOrder.status == status)
+        if symbol is not None:
+            query = query.where(LimitOrder.symbol == symbol)
+        query = query.order_by(LimitOrder.id.desc()).limit(limit)
+        async with self.session_factory() as session:
+            return list(await session.scalars(query))
 
     # ---------- Reads ----------
 
@@ -338,9 +591,24 @@ class PaperTradingService:
     def _quote(
         self, request: OrderRequest, account: VirtualAccount, position: Position | None
     ) -> Quote:
-        if request.symbol not in self.settings.supported_symbols:
-            raise OrderRejected(422, f"Nepodržan par: {request.symbol}")
+        self._require_supported(request.symbol)
         price_source, price = self._execution_price(request.symbol, request.side)
+        fill = self._fill_at(request, price, account, position)
+        return Quote(request=request, price=price, price_source=price_source, fill=fill)
+
+    def _require_supported(self, symbol: str) -> None:
+        if symbol not in self.settings.supported_symbols:
+            raise OrderRejected(422, f"Nepodržan par: {symbol}")
+
+    def _fill_at(
+        self,
+        request: OrderRequest,
+        price: Decimal,
+        account: VirtualAccount,
+        position: Position | None,
+    ) -> BuyFill | SellFill:
+        """What the order would trade at `price`, checked against the available cash or
+        quantity (reservations of open limit orders excluded)."""
         step = self._step(request.symbol)
         min_order = self.settings.paper_min_order_eur
         fill: BuyFill | SellFill
@@ -374,7 +642,7 @@ class PaperTradingService:
                 position_quantity=position.quantity,
                 cost_basis=position.cost_basis,
             )
-        return Quote(request=request, price=price, price_source=price_source, fill=fill)
+        return fill
 
     def _execution_price(self, symbol: str, side: Side) -> tuple[PriceType, Decimal]:
         # Read from memory at execution time, inside the lock; a price the browser saw is
@@ -394,6 +662,7 @@ class PaperTradingService:
         quote: Quote,
         account: VirtualAccount,
         position: Position | None,
+        limit_order_id: int | None = None,
     ) -> Trade:
         fill = quote.fill
         symbol = quote.request.symbol
@@ -422,7 +691,8 @@ class PaperTradingService:
             account_id=ACCOUNT_ID,
             symbol=symbol,
             side=quote.request.side,
-            order_type="market",
+            order_type="market" if limit_order_id is None else "limit",
+            limit_order_id=limit_order_id,
             quantity=fill.quantity,
             price=quote.price,
             price_source=quote.price_source,
@@ -534,6 +804,46 @@ class PaperTradingService:
         if self.manager is not None:
             message = {"type": message_type, "data": data.model_dump(mode="json")}
             await self.manager.broadcast(message)
+
+
+def _side(value: str) -> Side:
+    if value == "buy":
+        return "buy"
+    if value == "sell":
+        return "sell"
+    raise ValueError(f"Unknown order side: {value!r}")
+
+
+def _release(order: LimitOrder, account: VirtualAccount, position: Position | None) -> None:
+    """Frees what an open limit order holds: its cash (buy) or its quantity (sell)."""
+    if order.side == "buy":
+        account.reserved_cash -= order.reserved_eur
+    elif position is not None:
+        position.reserved_quantity -= order.quantity
+
+
+def _limit_fill(order: LimitOrder, position: Position | None) -> BuyFill | SellFill:
+    """The fill with the amounts fixed when the order was placed: reserved = charged."""
+    if order.side == "buy":
+        return BuyFill(
+            quantity=order.quantity,
+            notional=order.notional,
+            fee=order.fee,
+            total=order.reserved_eur,
+        )
+    # The reserved quantity can never be sold elsewhere, so the position must still hold it.
+    if position is None or position.quantity < order.quantity:
+        raise RuntimeError(f"Position of {order.symbol} no longer holds limit order {order.id}")
+    proceeds = order.notional - order.fee
+    cost_sold = paper_math.cost_of_sold(order.quantity, position.quantity, position.cost_basis)
+    return SellFill(
+        quantity=order.quantity,
+        notional=order.notional,
+        fee=order.fee,
+        proceeds=proceeds,
+        cost_sold=cost_sold,
+        realized_pnl=proceeds - cost_sold,
+    )
 
 
 def _sum_or_none(values: Iterable[Decimal | None]) -> Decimal | None:

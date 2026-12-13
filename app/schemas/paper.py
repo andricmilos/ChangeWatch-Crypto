@@ -12,6 +12,7 @@ from app.schemas.market import FRESHNESS_DESCRIPTION
 Side = Literal["buy", "sell"]
 PriceSource = Literal["ask", "bid", "last", "limit"]
 Freshness = Literal["live", "stale", "no_data"]
+LimitOrderStatus = Literal["open", "filled", "cancelled"]
 MAX_ORDER_VALUE = Decimal("1000000000")
 PRICE_SOURCE_DESCRIPTION = (
     "ask for a buy, bid for a sell; last when the pair has no bid/ask; limit for a limit order."
@@ -84,6 +85,19 @@ class MarketOrderIn(BaseModel):
             if self.all == (self.quantity is not None):
                 raise ValueError("A sell needs exactly one of quantity and all")
         return self
+
+
+class LimitOrderIn(MarketOrderIn):
+    """A market order's body plus the price at which it is executed (SPEC 17.9)."""
+
+    limit_price: Decimal = Field(
+        gt=0,
+        le=MAX_ORDER_VALUE,
+        decimal_places=8,
+        description="Buy when the ask falls to it, sell when the bid rises to it; at most the "
+        "pair's price decimals.",
+        examples=["65000"],
+    )
 
 
 class ResetIn(BaseModel):
@@ -223,6 +237,38 @@ class AccountView(VirtualModel):
 class MarketOrderResult(VirtualModel):
     trade: TradeOut
     account: AccountView
+
+
+class LimitOrderOut(VirtualModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int = Field(description="Limit order id.", examples=[7])
+    symbol: str = Field(description="Pair in Binance format.", examples=["BTCEUR"])
+    side: Side = Field(description="buy or sell.", examples=["buy"])
+    limit_price: Decimal = Field(description="Execution price in EUR.", examples=["65000"])
+    quantity: Decimal = Field(description="Quantity to trade.", examples=["0.00384"])
+    notional: Decimal = Field(description="quantity × limit_price, in EUR.", examples=["249.60"])
+    fee: Decimal = Field(description="Fee in EUR, fixed when placed.", examples=["0.25"])
+    reserved_eur: Decimal = Field(
+        description="Cash held while a buy is open (notional + fee); 0 for a sell.",
+        examples=["249.85"],
+    )
+    status: LimitOrderStatus = Field(description="open, filled or cancelled.", examples=["open"])
+    created_at: datetime = Field(
+        description="When it was placed.", examples=["2026-12-13T10:15:00Z"]
+    )
+    filled_at: datetime | None = Field(description="When it was executed.", examples=[None])
+    cancelled_at: datetime | None = Field(description="When it was cancelled.", examples=[None])
+    trade_id: int | None = Field(description="The trade it produced, once filled.", examples=[None])
+
+
+class LimitOrderResult(VirtualModel):
+    order: LimitOrderOut
+    account: AccountView
+
+
+class LimitOrderList(VirtualModel):
+    items: list[LimitOrderOut]
 
 
 class PositionList(VirtualModel):

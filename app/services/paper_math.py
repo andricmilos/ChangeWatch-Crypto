@@ -22,6 +22,7 @@ AMOUNT_TOO_SMALL = "Iznos je premali za jedan korak količine"
 QUANTITY_TOO_SMALL = "Količina je manja od jednog koraka količine"
 INSUFFICIENT_FUNDS = "Nedovoljno sredstava"
 INSUFFICIENT_QUANTITY = "Nedovoljna količina"
+LIMIT_ALREADY_REACHED = "Limit je već dostignut – koristi tržišni nalog"
 
 
 class OrderRejected(Exception):
@@ -159,11 +160,7 @@ def sell(
         if notional < min_order and quantity != available_quantity:
             raise below_minimum(min_order)
 
-        if quantity == position_quantity:
-            # The whole cost basis, so no cent of rounding is left on a closed position.
-            cost_sold = cost_basis
-        else:
-            cost_sold = round_eur(cost_basis * quantity / position_quantity)
+        cost_sold = cost_of_sold(quantity, position_quantity, cost_basis)
         return SellFill(
             quantity=quantity,
             notional=notional,
@@ -172,6 +169,23 @@ def sell(
             cost_sold=cost_sold,
             realized_pnl=proceeds - cost_sold,
         )
+
+
+def cost_of_sold(quantity: Decimal, position_quantity: Decimal, cost_basis: Decimal) -> Decimal:
+    """Part of the cost basis that leaves the position with the sold quantity."""
+    if quantity == position_quantity:
+        # The whole cost basis, so no cent of rounding is left on a closed position.
+        return cost_basis
+    with localcontext() as context:
+        context.prec = PRECISION
+        return round_eur(cost_basis * quantity / position_quantity)
+
+
+def limit_reached(side: str, limit_price: Decimal, market_price: Decimal) -> bool:
+    """A buy limit is reached when the ask falls to it, a sell limit when the bid rises to it."""
+    if side == "buy":
+        return market_price <= limit_price
+    return market_price >= limit_price
 
 
 def average_price(cost_basis: Decimal, quantity: Decimal) -> Decimal:

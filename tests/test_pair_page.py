@@ -477,6 +477,9 @@ def test_pair_page_has_alerts_for_this_pair(client):
     assert 'hx-post="/partials/alerts?pair=BTCEUR"' in html
     assert 'hx-get="/partials/alerts?pair=BTCEUR"' in html
     assert '<input type="hidden" name="symbol" value="BTCEUR">' in html
+    assert 'data-order-type="limit"' in html
+    assert "Otvoreni limit nalozi – BTC/EUR" in html
+    assert 'data-marker-kind="trades"' in html
     # The live price is only a placeholder (set by pair.js); the field starts empty.
     assert 'placeholder="Cena (EUR)"' in html
     assert 'name="target_price" value=' not in html
@@ -504,6 +507,9 @@ def test_pair_page_has_virtual_trading_for_this_pair(client):
     assert 'data-open-side="sell"' in html
     # The pair is fixed; the account-wide parts stay on the dashboard.
     assert '<input type="hidden" name="symbol" value="BTCEUR">' in html
+    assert 'data-order-type="limit"' in html
+    assert "Otvoreni limit nalozi – BTC/EUR" in html
+    assert 'data-marker-kind="trades"' in html
     assert 'id="paper-positions"' not in html
     assert 'id="paper-reset"' not in html
     assert html.index('src="/static/js/paper.js"') < html.index('src="/static/js/pair.js"')

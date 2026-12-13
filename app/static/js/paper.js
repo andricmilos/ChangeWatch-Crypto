@@ -9,7 +9,9 @@
 //   to the history and paper_reset clears it. After a reconnect everything is loaded again,
 //   because messages sent while the socket was down are lost;
 // - amounts arrive as strings; Number() is used only to format them for display;
-// - with PAPER_TRADING_ENABLED=false the form and the reset are not shown.
+// - with PAPER_TRADING_ENABLED=false the form and the reset are not shown;
+// - a limit order has a fixed price, so it is placed without a preview: the form shows what
+//   it would reserve, and paper_limit_order_updated keeps the list of open orders current.
 
 const paperPanel = (() => {
   const TRADES_LIMIT = 50;
@@ -25,6 +27,11 @@ const paperPanel = (() => {
     limit: "limit cena",
   };
   const SIDE_LABELS = { buy: "Kupovina", sell: "Prodaja" };
+  const LIMIT_HINTS = {
+    buy: "Kupovina se izvršava po limit ceni kad prodajna cena (ask) padne na nju ili ispod.",
+    sell: "Prodaja se izvršava po limit ceni kad kupovna cena (bid) poraste do nje ili iznad.",
+  };
+  const RESERVATION_END = "dok se nalog ne izvrši ili ne otkaže.";
   const ACCOUNT_CHANGED_MESSAGE =
     "Nalog je zajednički i upravo se promenio – napravi novi pregled pre potvrde.";
   const STALE_PRICE_MESSAGE =
@@ -54,13 +61,18 @@ const paperPanel = (() => {
     pairActions: byId("paper-pair-actions"),
     form: byId("paper-form"),
     symbol: panel.querySelector('#paper-form [name="symbol"]'),
+    typeButtons: [...panel.querySelectorAll("[data-order-type]")],
     sideButtons: [...panel.querySelectorAll("[data-side]")],
     modeGroup: panel.querySelector(".paper-mode"),
     modeButtons: [...panel.querySelectorAll("[data-mode]")],
     amount: byId("paper-amount"),
     amountLabel: byId("paper-amount-label"),
+    limitField: byId("paper-limit-field"),
+    limitPrice: byId("paper-limit-price"),
+    limitHint: byId("paper-limit-hint"),
     available: byId("paper-available"),
-    submit: panel.querySelector('#paper-form [type="submit"]'),
+    reservation: byId("paper-reservation"),
+    submit: byId("paper-submit"),
     sellAll: byId("paper-sell-all"),
     preview: byId("paper-preview"),
     confirm: byId("paper-confirm"),
@@ -76,6 +88,11 @@ const paperPanel = (() => {
     trades: byId("paper-trades"),
     tradesBody: byId("paper-trades-body"),
     tradesEmpty: byId("paper-trades-empty"),
+    limitOrders: byId("paper-limit-orders"),
+    limitEmpty: byId("paper-limit-empty"),
+    limitTable: byId("paper-limit-table"),
+    limitBody: byId("paper-limit-body"),
+    limitError: byId("paper-limit-error"),
     reset: byId("paper-reset"),
     resetOpen: byId("paper-reset-open"),
     resetConfirm: byId("paper-reset-confirm"),
@@ -92,6 +109,7 @@ const paperPanel = (() => {
     account: null,
     // Newest first, at most TRADES_LIMIT, unique by id.
     trades: [],
+    orderType: "market",
     side: "buy",
     mode: "eur",
     // The body the shown preview was made for; "Potvrdi" sends exactly this.
@@ -103,6 +121,12 @@ const paperPanel = (() => {
     accountVersion: 0,
     // Bumped by every trades load and by a reset, so an older answer is dropped.
     tradesLoadId: 0,
+    // id -> open limit order (of the pair, on the pair page).
+    limitOrders: new Map(),
+    // paper_limit_order_updated messages that arrive while the list loads are applied after it.
+    limitLoadId: 0,
+    limitLoading: false,
+    limitBuffer: [],
     equityPeriod: "24h",
     equityRequestId: 0,
     equityReloadTimer: null,
@@ -377,6 +401,7 @@ const paperPanel = (() => {
     }
     if (!on) elements.form.hidden = true;
     renderAccount();
+    renderLimitOrders();
   }
 
   // ---------- Order form ----------
@@ -403,9 +428,11 @@ const paperPanel = (() => {
   }
 
   function renderForm() {
+    setPressed(elements.typeButtons, "orderType", state.orderType);
     setPressed(elements.sideButtons, "side", state.side);
     setPressed(elements.modeButtons, "mode", state.mode);
     const buying = state.side === "buy";
+    const limit = state.orderType === "limit";
     // A sell is always a quantity (or everything): the API takes no EUR amount for it.
     elements.modeGroup.hidden = !buying;
     elements.sellAll.hidden = buying;
@@ -413,13 +440,23 @@ const paperPanel = (() => {
     const inEur = buying && state.mode === "eur";
     elements.amountLabel.textContent = inEur ? "Iznos (EUR, sa naknadom)" : `Količina (${asset})`;
     elements.amount.placeholder = inEur ? "npr. 250" : "npr. 0,01";
+    elements.limitField.hidden = !limit;
+    elements.limitHint.hidden = !limit;
+    elements.limitHint.textContent = LIMIT_HINTS[state.side];
+    elements.submit.textContent = limit ? "Postavi limit – virtuelno" : "Pregled";
+    elements.sellAll.textContent = limit ? "Prodaj sve po limitu" : "Prodaj sve";
     renderAvailable();
+    renderReservation();
   }
 
   function renderAvailable() {
     if (!elements.available || state.account === null) return;
     if (state.side === "buy") {
-      elements.available.textContent = `Raspoloživo: ${formatEur(state.account.available_cash)}`;
+      const reserved = state.account.reserved_cash;
+      const note =
+        Number(reserved) > 0 ? ` (rezervisano za limit naloge: ${formatEur(reserved)})` : "";
+      elements.available.textContent =
+        `Raspoloživo: ${formatEur(state.account.available_cash)}${note}`;
       return;
     }
     const symbol = currentSymbol();
@@ -430,7 +467,41 @@ const paperPanel = (() => {
     }
     // Display only: the server decides what can be sold.
     const available = String(Number(position.quantity) - Number(position.reserved_quantity));
-    elements.available.textContent = `Raspoloživo: ${quantityText(available, symbol)}`;
+    const note =
+      Number(position.reserved_quantity) > 0
+        ? ` (rezervisano za limit naloge: ${quantityText(position.reserved_quantity, symbol)})`
+        : "";
+    elements.available.textContent = `Raspoloživo: ${quantityText(available, symbol)}${note}`;
+  }
+
+  // Display only: what a limit order would hold back; the server works out the exact amount.
+  function reservationText() {
+    const symbol = currentSymbol();
+    const amount = parseAmount(elements.amount.value, 8);
+    if (state.side === "sell") {
+      if (amount.error) return `Rezerviše se količina za prodaju ${RESERVATION_END}`;
+      return `Rezervisaće se ${quantityText(amount.value, symbol)} ${RESERVATION_END}`;
+    }
+    if (state.mode === "eur") {
+      if (amount.error) return `Rezerviše se iznos sa naknadom ${RESERVATION_END}`;
+      return (
+        `Rezervisaće se najviše ${formatEur(amount.value)} (vrednost + naknada) ` +
+        RESERVATION_END
+      );
+    }
+    const price = parseAmount(elements.limitPrice.value, 8);
+    if (amount.error || price.error || state.config === null) {
+      return `Rezerviše se vrednost po limit ceni sa naknadom ${RESERVATION_END}`;
+    }
+    const feeRate = Number(state.config.fee_percent) / 100;
+    const total = Number(amount.value) * Number(price.value) * (1 + feeRate);
+    return (
+      `Rezervisaće se oko ${formatEur(String(total))} (vrednost + naknada) ` + RESERVATION_END
+    );
+  }
+
+  function renderReservation() {
+    showMessage(elements.reservation, state.orderType === "limit" ? reservationText() : null);
   }
 
   // Accepts "250", "0,5" and "0.5"; returns the value with a dot, as the API wants it.
@@ -447,14 +518,23 @@ const paperPanel = (() => {
     return { value };
   }
 
+  // { body } or { error, field } with the input to focus.
   function orderBody(sellAll) {
     const symbol = currentSymbol();
-    if (sellAll) return { body: { symbol, side: "sell", all: true } };
-    const inEur = state.side === "buy" && state.mode === "eur";
-    const parsed = parseAmount(elements.amount.value, inEur ? 2 : 8);
-    if (parsed.error) return { error: parsed.error };
-    const field = inEur ? "amount_eur" : "quantity";
-    return { body: { symbol, side: state.side, [field]: parsed.value } };
+    let body;
+    if (sellAll) {
+      body = { symbol, side: "sell", all: true };
+    } else {
+      const inEur = state.side === "buy" && state.mode === "eur";
+      const parsed = parseAmount(elements.amount.value, inEur ? 2 : 8);
+      if (parsed.error) return { error: parsed.error, field: elements.amount };
+      const field = inEur ? "amount_eur" : "quantity";
+      body = { symbol, side: state.side, [field]: parsed.value };
+    }
+    if (state.orderType !== "limit") return { body };
+    const price = parseAmount(elements.limitPrice.value, priceDecimals(symbol) ?? 8);
+    if (price.error) return { error: `Limit cena: ${price.error}`, field: elements.limitPrice };
+    return { body: { ...body, limit_price: price.value } };
   }
 
   function setBusy(busy) {
@@ -468,10 +548,10 @@ const paperPanel = (() => {
     if (state.busy) return;
     invalidatePreview();
     clearMessages();
-    const { body, error } = orderBody(sellAll);
+    const { body, error, field } = orderBody(sellAll);
     if (error) {
       showMessage(elements.formError, error);
-      elements.amount.focus();
+      field.focus();
       return;
     }
     const version = state.formVersion;
@@ -533,6 +613,57 @@ const paperPanel = (() => {
     scheduleEquityReload();
   }
 
+  function limitOrderSummary(order) {
+    const verb = order.side === "buy" ? "kupovina" : "prodaja";
+    const quantity = quantityText(order.quantity, order.symbol);
+    const price = formatPrice(order.limit_price, false, order.symbol);
+    const reserved = order.side === "buy" ? formatEur(order.reserved_eur) : quantity;
+    return (
+      `VIRTUELNO: limit nalog postavljen – ${verb} ${quantity} po ${price} €, ` +
+      `rezervisano ${reserved}.`
+    );
+  }
+
+  async function placeLimitOrder(sellAll) {
+    if (state.busy) return;
+    invalidatePreview();
+    clearMessages();
+    const { body, error, field } = orderBody(sellAll);
+    if (error) {
+      showMessage(elements.formError, error);
+      field.focus();
+      return;
+    }
+    setBusy(true);
+    const result = await send("/api/paper/limit-orders", jsonRequest("POST", body));
+    setBusy(false);
+    if (result.error) {
+      showMessage(elements.formError, result.error);
+      return;
+    }
+    elements.amount.value = "";
+    showMessage(elements.formSuccess, limitOrderSummary(result.body.order));
+    applyAccount(result.body.account);
+    applyLimitOrder(result.body.order);
+    renderReservation();
+  }
+
+  function submitOrder(sellAll) {
+    if (state.orderType === "limit") {
+      placeLimitOrder(sellAll);
+    } else {
+      requestPreview(sellAll);
+    }
+  }
+
+  function selectOrderType(orderType) {
+    if (state.orderType === orderType) return;
+    state.orderType = orderType;
+    invalidatePreview();
+    clearMessages();
+    renderForm();
+  }
+
   function selectSide(side) {
     if (state.side === side) return;
     state.side = side;
@@ -551,6 +682,9 @@ const paperPanel = (() => {
   }
 
   function setUpForm() {
+    for (const button of elements.typeButtons) {
+      button.addEventListener("click", () => selectOrderType(button.dataset.orderType));
+    }
     for (const button of elements.sideButtons) {
       button.addEventListener("click", () => selectSide(button.dataset.side));
     }
@@ -572,18 +706,118 @@ const paperPanel = (() => {
       clearMessages();
       renderForm();
     });
-    elements.amount.addEventListener("input", invalidatePreview);
+    elements.amount.addEventListener("input", () => {
+      invalidatePreview();
+      renderReservation();
+    });
+    elements.limitPrice.addEventListener("input", renderReservation);
     elements.form.addEventListener("submit", (event) => {
       event.preventDefault();
-      requestPreview(false);
+      submitOrder(false);
     });
-    elements.sellAll.addEventListener("click", () => requestPreview(true));
+    elements.sellAll.addEventListener("click", () => submitOrder(true));
     elements.confirm.addEventListener("click", confirmOrder);
     elements.cancel.addEventListener("click", () => {
       invalidatePreview();
       elements.amount.focus();
     });
     renderForm();
+  }
+
+  // ---------- Open limit orders ----------
+
+  function applyLimitOrder(order) {
+    // The pair page lists only its own pair.
+    if (fixedSymbol !== null && order.symbol !== fixedSymbol) return;
+    if (order.status === "open") {
+      state.limitOrders.set(order.id, order);
+    } else {
+      state.limitOrders.delete(order.id);
+    }
+    renderLimitOrders();
+  }
+
+  function limitOrderRow(order) {
+    const symbol = order.symbol;
+    const row = document.createElement("tr");
+    const ms = parseUtc(order.created_at);
+    const side = cell(SIDE_LABELS[order.side], order.side === "buy" ? "positive" : "negative");
+    const reserved =
+      order.side === "buy" ? formatEur(order.reserved_eur) : quantityText(order.quantity, symbol);
+    const actions = cell("", "");
+    if (enabled()) {
+      const cancel = document.createElement("button");
+      cancel.type = "button";
+      cancel.className = "note-button";
+      cancel.textContent = "Otkaži";
+      cancel.setAttribute("aria-label", `Otkaži limit nalog ${displayName(symbol)}`);
+      cancel.addEventListener("click", () => cancelLimitOrder(order.id, cancel));
+      actions.append(cancel);
+    }
+    row.append(
+      cell(Number.isNaN(ms) ? MISSING : tradeTimeFormat.format(ms), ""),
+      cell(displayName(symbol), "pair"),
+      side,
+      cell(quantityText(order.quantity, symbol)),
+      cell(`${formatPrice(order.limit_price, false, symbol)} €`),
+      cell(reserved),
+      actions,
+    );
+    return row;
+  }
+
+  function renderLimitOrders() {
+    if (!elements.limitOrders || state.limitLoading) return;
+    const orders = [...state.limitOrders.values()].sort((a, b) => b.id - a.id);
+    elements.limitOrders.hidden = false;
+    elements.limitTable.hidden = orders.length === 0;
+    elements.limitEmpty.hidden = orders.length > 0;
+    elements.limitBody.replaceChildren(...orders.map(limitOrderRow));
+  }
+
+  async function cancelLimitOrder(orderId, button) {
+    button.disabled = true;
+    showMessage(elements.limitError, null);
+    const result = await send(`/api/paper/limit-orders/${orderId}`, { method: "DELETE" });
+    button.disabled = false;
+    if (result.error) {
+      showMessage(elements.limitError, result.error);
+      return;
+    }
+    applyAccount(result.body.account);
+    applyLimitOrder(result.body.order);
+  }
+
+  async function loadLimitOrders() {
+    if (!elements.limitOrders) return;
+    const loadId = ++state.limitLoadId;
+    state.limitLoading = true;
+    state.limitBuffer = [];
+    const params = new URLSearchParams({ status: "open" });
+    if (fixedSymbol !== null) params.set("symbol", fixedSymbol);
+    const result = await send(`/api/paper/limit-orders?${params}`);
+    // A reset or a newer load happened meanwhile.
+    if (loadId !== state.limitLoadId) return;
+    state.limitLoading = false;
+    const buffered = state.limitBuffer;
+    state.limitBuffer = [];
+    if (result.error) {
+      showMessage(elements.limitError, `Limit nalozi nisu učitani: ${result.error}`);
+      return;
+    }
+    showMessage(elements.limitError, null);
+    state.limitOrders = new Map(result.body.items.map((order) => [order.id, order]));
+    // Messages keep their order, so a placed-then-filled order ends up removed.
+    for (const order of buffered) applyLimitOrder(order);
+    renderLimitOrders();
+  }
+
+  function handleLimitOrderMessage(order) {
+    if (state.limitLoading) {
+      state.limitBuffer.push(order);
+      return;
+    }
+    applyLimitOrder(order);
   }
 
   // ---------- Trade history ----------
@@ -760,6 +994,12 @@ const paperPanel = (() => {
     state.tradesLoadId += 1;
     state.trades = [];
     renderTrades();
+    // A reset cancels every open limit order; a list load started before it is dropped.
+    state.limitLoadId += 1;
+    state.limitLoading = false;
+    state.limitBuffer = [];
+    state.limitOrders = new Map();
+    renderLimitOrders();
     dropPreviewOfChangedAccount();
     applyAccount(account);
     scheduleEquityReload();
@@ -781,6 +1021,7 @@ const paperPanel = (() => {
     loadConfig();
     loadAccount();
     loadTrades();
+    loadLimitOrders();
     loadEquity();
   }
 
@@ -797,6 +1038,9 @@ const paperPanel = (() => {
         break;
       case "paper_reset":
         applyReset(message.data);
+        break;
+      case "paper_limit_order_updated":
+        handleLimitOrderMessage(message.data);
         break;
       default:
         break;
@@ -815,6 +1059,7 @@ const paperPanel = (() => {
     if (!panel) return;
     renderAccount();
     renderTrades();
+    renderLimitOrders();
   }
 
   function init() {

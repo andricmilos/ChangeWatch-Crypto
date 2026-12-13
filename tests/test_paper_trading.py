@@ -12,7 +12,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.config import Settings
 from app.database import Base
-from app.models import EquitySnapshot, Position, Trade, VirtualAccount
+from app.models import EquitySnapshot, LimitOrder, Position, Trade, VirtualAccount
 from app.schemas.market import MarketTicker
 from app.services import paper_trading_service
 from app.services.exchange_client import SymbolPrecision, to_display_symbol
@@ -758,3 +758,307 @@ async def test_nothing_runs_while_trading_is_switched_off(timed_paper):
     timed_paper.start()
 
     assert timed_paper._tasks == []
+
+
+# ---------- Limit orders ----------
+
+
+def limit_buy(amount: str = "1000") -> OrderRequest:
+    return OrderRequest("BTCEUR", "buy", amount_eur=D(amount))
+
+
+async def tick(paper, market, **prices: str) -> None:
+    """A new price, handed to the limit order subscriber as the event bus would."""
+    await market.quote(**prices)
+    await paper.handle_limit_event(ticker_event(market.service))
+
+
+async def stored_order(session_factory, order_id: int) -> LimitOrder:
+    async with session_factory() as session:
+        order = await session.get(LimitOrder, order_id)
+    assert order is not None
+    return order
+
+
+def messages_of(manager: RecordingManager, message_type: str) -> list[dict[str, Any]]:
+    return [m for m in manager.messages if m["type"] == message_type]
+
+
+async def test_limit_buy_reserves_cash_with_the_fee(paper, market, session_factory, manager):
+    result = await paper.place_limit_order(limit_buy(), D("48000"))
+
+    order = result.order
+    # 1000 / (48000 × 1.001) = 0.020812..., rounded down to the 0.00001 step.
+    assert (order.quantity, order.notional, order.fee) == (D("0.02081"), D("998.88"), D("1.00"))
+    assert (order.reserved_eur, order.status, order.virtual) == (D("999.88"), "open", True)
+    assert (result.account.cash_balance, result.account.reserved_cash) == (
+        D("10000.00"),
+        D("999.88"),
+    )
+    assert result.account.available_cash == D("9000.12")
+    account, positions, trades = await stored(session_factory)
+    assert (account.reserved_cash, positions, trades) == (D("999.88"), [], 0)
+    assert [m["type"] for m in manager.messages] == [
+        "paper_limit_order_updated",
+        "paper_account_updated",
+    ]
+    assert paper.open_limit_orders("BTCEUR")[0].id == order.id
+
+
+async def test_reserved_cash_cannot_be_spent_by_another_order(paper, market):
+    await paper.place_limit_order(limit_buy("9000"), D("48000"))
+
+    market_order = await rejected(paper.buy("BTCEUR", amount_eur=D("1500")))
+    limit_order = await rejected(paper.place_limit_order(limit_buy("1500"), D("47000")))
+
+    assert (market_order.status_code, market_order.detail) == (400, "Nedovoljno sredstava")
+    assert (limit_order.status_code, limit_order.detail) == (400, "Nedovoljno sredstava")
+
+
+async def test_not_enough_cash_for_a_limit_buy(paper, market, session_factory, manager):
+    error = await rejected(paper.place_limit_order(limit_buy("20000"), D("48000")))
+
+    assert (error.status_code, error.detail) == (400, "Nedovoljno sredstava")
+    account, _, _ = await stored(session_factory)
+    assert account.reserved_cash == D("0")
+    assert paper.open_limit_orders("BTCEUR") == []
+    assert manager.messages == []
+
+
+async def test_limit_sell_reserves_the_quantity(paper, market, session_factory):
+    await paper.buy("BTCEUR", amount_eur=D("1000"))
+
+    await paper.place_limit_order(OrderRequest("BTCEUR", "sell", all=True), D("51000"))
+
+    _, [position], _ = await stored(session_factory)
+    assert position.reserved_quantity == D("0.01998")
+    sell_all = await rejected(paper.sell("BTCEUR", all=True))
+    assert (sell_all.status_code, sell_all.detail) == (400, "Nedovoljna količina")
+
+
+async def test_cancelling_frees_the_reservation(paper, market, session_factory, manager):
+    await paper.buy("BTCEUR", amount_eur=D("1000"))
+    buy = await paper.place_limit_order(limit_buy(), D("48000"))
+    sell = await paper.place_limit_order(OrderRequest("BTCEUR", "sell", all=True), D("51000"))
+    manager.messages.clear()
+
+    await paper.cancel_limit_order(buy.order.id)
+    result = await paper.cancel_limit_order(sell.order.id)
+
+    assert (result.order.status, result.order.cancelled_at is not None) == ("cancelled", True)
+    account, [position], _ = await stored(session_factory)
+    assert (account.reserved_cash, position.reserved_quantity) == (D("0"), D("0"))
+    assert paper.open_limit_orders("BTCEUR") == []
+    assert [m["type"] for m in manager.messages] == [
+        "paper_limit_order_updated",
+        "paper_account_updated",
+    ] * 2
+    # Everything can be sold again.
+    await paper.sell("BTCEUR", all=True)
+
+
+async def test_cancelling_twice_or_an_unknown_order(paper, market):
+    result = await paper.place_limit_order(limit_buy(), D("48000"))
+    await paper.cancel_limit_order(result.order.id)
+
+    again = await rejected(paper.cancel_limit_order(result.order.id))
+    unknown = await rejected(paper.cancel_limit_order(999))
+
+    assert again.status_code == 409
+    assert unknown.status_code == 404
+
+
+async def test_limit_buy_fills_at_the_limit_when_the_ask_reaches_it(
+    paper, market, session_factory, manager
+):
+    placed = await paper.place_limit_order(limit_buy(), D("48000"))
+    manager.messages.clear()
+
+    await tick(paper, market, bid="47990", ask="48000.01")
+    assert paper.open_limit_orders("BTCEUR") != []
+
+    await tick(paper, market, bid="47990", ask="48000")
+
+    order = await stored_order(session_factory, placed.order.id)
+    assert (order.status, order.filled_at is not None) == ("filled", True)
+    account, [position], trades = await stored(session_factory)
+    # Charged exactly what was reserved; nothing stays reserved.
+    assert (account.cash_balance, account.reserved_cash) == (D("9000.12"), D("0"))
+    assert (position.quantity, position.cost_basis) == (D("0.02081"), D("999.88"))
+    assert trades == 1
+    [trade] = await paper.trades()
+    assert (trade.order_type, trade.price, trade.price_source) == ("limit", D("48000"), "limit")
+    assert (trade.limit_order_id, order.trade_id) == (order.id, trade.id)
+    assert [m["type"] for m in manager.messages] == [
+        "paper_limit_order_updated",
+        "paper_trade",
+        "paper_account_updated",
+    ]
+    assert manager.messages[0]["data"]["status"] == "filled"
+    assert paper.open_limit_orders("BTCEUR") == []
+
+
+async def test_limit_sell_fills_at_the_limit_when_the_bid_reaches_it(
+    paper, market, session_factory
+):
+    await paper.buy("BTCEUR", amount_eur=D("1000"))
+    request = OrderRequest("BTCEUR", "sell", all=True)
+    placed = await paper.place_limit_order(request, D("51000"))
+
+    await tick(paper, market, bid="50999.99", ask="51010")
+    assert (await stored_order(session_factory, placed.order.id)).status == "open"
+
+    await tick(paper, market, bid="51000", ask="51010")
+
+    account, positions, _ = await stored(session_factory)
+    [trade, _] = await paper.trades()
+    # 0.01998 × 51000 = 1018.98, fee 1.02, cost basis 1000.00.
+    assert (trade.price, trade.notional, trade.fee) == (D("51000"), D("1018.98"), D("1.02"))
+    assert trade.realized_pnl == D("17.96")
+    assert (account.cash_balance, positions) == (D("10017.96"), [])
+
+
+async def test_last_price_decides_without_bid_and_ask(paper, market, session_factory):
+    placed = await paper.place_limit_order(limit_buy(), D("48000"))
+
+    await tick(paper, market, last="48000")
+
+    assert (await stored_order(session_factory, placed.order.id)).status == "filled"
+
+
+async def test_100_rapid_prices_fill_exactly_once(paper, market, market_service, session_factory):
+    placed = await paper.place_limit_order(limit_buy(), D("48000"))
+    await market.quote(bid="47000", ask="47500")
+    events = [ticker_event(market_service) for _ in range(100)]
+
+    await asyncio.gather(*(paper.handle_limit_event(event) for event in events))
+
+    account, [position], trades = await stored(session_factory)
+    assert trades == 1
+    assert (account.cash_balance, position.quantity) == (D("9000.12"), D("0.02081"))
+    assert (await stored_order(session_factory, placed.order.id)).status == "filled"
+
+
+async def test_an_order_filled_in_the_database_is_not_filled_again(paper, market, session_factory):
+    placed = await paper.place_limit_order(limit_buy(), D("48000"))
+    [order] = paper.open_limit_orders("BTCEUR")
+    async with session_factory() as session, session.begin():
+        stored_row = await session.get(LimitOrder, placed.order.id)
+        assert stored_row is not None
+        stored_row.status = "filled"
+
+    assert await paper.fill_limit_order(order) is None
+    _, _, trades = await stored(session_factory)
+    assert trades == 0
+
+
+async def test_stale_price_does_not_fill(paper, market, session_factory):
+    placed = await paper.place_limit_order(limit_buy(), D("48000"))
+    await market.quote(bid="47000", ask="47500")
+    market.go_stale()
+
+    await paper.handle_limit_event(ticker_event(market.service))
+
+    assert (await stored_order(session_factory, placed.order.id)).status == "open"
+    assert len(paper.open_limit_orders("BTCEUR")) == 1
+
+
+async def test_stale_price_refuses_a_new_limit_order(paper, market):
+    market.go_stale()
+
+    error = await rejected(paper.place_limit_order(limit_buy(), D("48000")))
+
+    assert error.status_code == 503
+
+
+async def test_failed_fill_leaves_the_order_open(paper, market, session_factory, monkeypatch):
+    placed = await paper.place_limit_order(limit_buy(), D("48000"))
+
+    async def broken_snapshot(session, view):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(paper, "_add_snapshot", broken_snapshot)
+    with pytest.raises(RuntimeError):
+        await tick(paper, market, bid="47000", ask="47500")
+
+    account, positions, trades = await stored(session_factory)
+    assert (account.cash_balance, account.reserved_cash) == (D("10000.00"), D("999.88"))
+    assert (positions, trades) == ([], 0)
+    assert (await stored_order(session_factory, placed.order.id)).status == "open"
+    # Still in memory, so the next price fills it.
+    monkeypatch.undo()
+    await paper.handle_limit_event(ticker_event(market.service))
+    assert (await stored_order(session_factory, placed.order.id)).status == "filled"
+
+
+@pytest.mark.parametrize(
+    ("side", "limit_price"), [("buy", "50000"), ("buy", "50001"), ("sell", "49900")]
+)
+async def test_limit_already_reached_is_refused(paper, market, side, limit_price):
+    await paper.buy("BTCEUR", amount_eur=D("1000"))
+    request = limit_buy() if side == "buy" else OrderRequest("BTCEUR", "sell", all=True)
+
+    error = await rejected(paper.place_limit_order(request, D(limit_price)))
+
+    assert (error.status_code, error.detail) == (
+        422,
+        "Limit je već dostignut – koristi tržišni nalog",
+    )
+
+
+async def test_limit_price_with_too_many_decimals_is_refused(paper, market):
+    # BTCEUR prices have 2 decimals in the precision fixture.
+    error = await rejected(paper.place_limit_order(limit_buy(), D("48000.001")))
+
+    assert error.status_code == 422
+    await paper.place_limit_order(limit_buy(), D("48000.10"))
+
+
+async def test_at_most_20_open_limit_orders(paper, market):
+    placed = [await paper.place_limit_order(limit_buy("20"), D("40000")) for _ in range(20)]
+
+    error = await rejected(paper.place_limit_order(limit_buy("20"), D("40000")))
+
+    assert (error.status_code, error.detail) == (400, "Najviše 20 otvorenih limit naloga")
+    await paper.cancel_limit_order(placed[0].order.id)
+    await paper.place_limit_order(limit_buy("20"), D("40000"))
+
+
+async def test_reset_cancels_every_open_limit_order(paper, market, session_factory):
+    await paper.buy("BTCEUR", amount_eur=D("1000"))
+    buy = await paper.place_limit_order(limit_buy(), D("48000"))
+    sell = await paper.place_limit_order(OrderRequest("BTCEUR", "sell", all=True), D("51000"))
+
+    await paper.reset()
+
+    for order_id in (buy.order.id, sell.order.id):
+        assert (await stored_order(session_factory, order_id)).status == "cancelled"
+    assert paper.open_limit_orders("BTCEUR") == []
+    assert await paper.limit_orders() == []
+    account, _, _ = await stored(session_factory)
+    assert (account.cash_balance, account.reserved_cash) == (D("10000.00"), D("0.00"))
+    await tick(paper, market, bid="47000", ask="47500")
+    _, _, trades = await stored(session_factory)
+    assert trades == 0
+
+
+async def test_open_limit_orders_are_loaded_at_startup(
+    paper, market, session_factory, market_service, settings, precision
+):
+    placed = await paper.place_limit_order(limit_buy(), D("48000"))
+
+    restarted = PaperTradingService(session_factory, market_service, settings, precision)
+    await restarted.ensure_account()
+
+    assert [order.id for order in restarted.open_limit_orders("BTCEUR")] == [placed.order.id]
+
+
+async def test_limit_orders_are_not_filled_while_trading_is_switched_off(
+    paper, market, settings, session_factory
+):
+    placed = await paper.place_limit_order(limit_buy(), D("48000"))
+    settings.paper_trading_enabled = False
+
+    await tick(paper, market, bid="47000", ask="47500")
+
+    assert (await stored_order(session_factory, placed.order.id)).status == "open"

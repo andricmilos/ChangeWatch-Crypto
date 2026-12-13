@@ -301,3 +301,156 @@ def test_reset_deletes_equity_history(client):
     client.post("/api/paper/reset", json={"confirm": True})
 
     assert client.get("/api/paper/equity").json()["items"] == []
+
+
+# ---------- Limit orders ----------
+
+LIMIT_BUY = {**BUY, "limit_price": "48000"}
+
+
+def place_limit(client: TestClient, **body: Any) -> Response:
+    return client.post("/api/paper/limit-orders", json={**LIMIT_BUY, **body})
+
+
+def test_limit_buy_returns_201_with_order_and_account(client):
+    response = place_limit(client)
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["virtual"] is True
+    order = body["order"]
+    assert (order["virtual"], order["status"], order["side"]) == (True, "open", "buy")
+    # No stepSize loaded here, so the 8-decimal step spends the whole amount.
+    assert (order["limit_price"], order["reserved_eur"]) == ("48000", "1000.00")
+    assert (body["account"]["reserved_cash"], body["account"]["available_cash"]) == (
+        "1000.00",
+        "9000.00",
+    )
+
+
+def test_limit_orders_list_open_newest_first(client):
+    first = place_limit(client, amount_eur="100").json()["order"]["id"]
+    second = place_limit(client, amount_eur="200").json()["order"]["id"]
+    client.delete(f"/api/paper/limit-orders/{first}")
+
+    open_orders = client.get("/api/paper/limit-orders").json()
+    every_order = client.get("/api/paper/limit-orders", params={"status": "all"}).json()
+
+    assert open_orders["virtual"] is True
+    assert [item["id"] for item in open_orders["items"]] == [second]
+    assert [item["id"] for item in every_order["items"]] == [second, first]
+
+
+@pytest.mark.parametrize("params", [{"status": "done"}, {"limit": 0}, {"limit": 201}])
+def test_limit_orders_bad_query_is_422(client, params):
+    assert client.get("/api/paper/limit-orders", params=params).status_code == 422
+
+
+def test_limit_orders_unknown_symbol_is_404(client):
+    response = client.get("/api/paper/limit-orders", params={"symbol": "XRPEUR"})
+
+    assert response.status_code == 404
+
+
+def test_cancel_limit_order(client):
+    order_id = place_limit(client).json()["order"]["id"]
+
+    response = client.delete(f"/api/paper/limit-orders/{order_id}")
+
+    assert response.status_code == 200
+    assert response.json()["order"]["status"] == "cancelled"
+    assert response.json()["account"]["reserved_cash"] == "0.00"
+    again = client.delete(f"/api/paper/limit-orders/{order_id}")
+    assert (again.status_code, again.json()) == (409, {"detail": "Limit nalog više nije otvoren"})
+    assert client.delete("/api/paper/limit-orders/999").status_code == 404
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"limit_price": None},
+        {"limit_price": "0"},
+        {"limit_price": "-1"},
+        {"limit_price": "48000.000000001"},
+        {"limit_price": "NaN"},
+        {"limit_price": "50000"},  # the ask is already there
+        {"symbol": "XRPEUR"},
+        {"amount_eur": None},
+    ],
+)
+def test_invalid_limit_order_is_422(client, body):
+    assert place_limit(client, **body).status_code == 422
+
+
+def test_reset_cancels_open_limit_orders(client):
+    place_limit(client)
+
+    client.post("/api/paper/reset", json={"confirm": True})
+
+    assert client.get("/api/paper/limit-orders").json()["items"] == []
+    cancelled = client.get("/api/paper/limit-orders", params={"status": "cancelled"}).json()
+    assert len(cancelled["items"]) == 1
+
+
+@pytest.mark.parametrize("settings", [Settings(_env_file=None, paper_trading_enabled=False)])
+def test_switched_off_server_rejects_limit_orders(client, settings):
+    assert place_limit(client).status_code == 403
+    assert client.delete("/api/paper/limit-orders/1").status_code == 403
+    assert client.get("/api/paper/limit-orders").status_code == 200
+
+
+def test_limit_order_errors_match_documentation(client):
+    schema = client.get("/openapi.json").json()
+    paper = app.dependency_overrides[get_paper_service]()
+
+    def send(**body: Any) -> Callable[[], Response]:
+        return lambda: place_limit(client, **body)
+
+    def stale() -> Response:
+        saved = paper.market_service.client.last_message_at
+        paper.market_service.client.last_message_at = datetime.now(UTC) - timedelta(minutes=5)
+        try:
+            return place_limit(client)
+        finally:
+            paper.market_service.client.last_message_at = saved
+
+    def disabled(send_request: Callable[[], Response]) -> Callable[[], Response]:
+        def run() -> Response:
+            paper.settings.paper_trading_enabled = False
+            try:
+                return send_request()
+            finally:
+                paper.settings.paper_trading_enabled = True
+
+        return run
+
+    assert_errors_match(
+        schema,
+        "post",
+        "/api/paper/limit-orders",
+        [
+            (400, send(amount_eur="20000")),
+            (403, disabled(send())),
+            (422, send(limit_price="50000")),
+            (429, over_limit(write_limiter, send(amount_eur="20"))),
+            (503, stale),
+        ],
+    )
+
+    order_id = place_limit(client).json()["order"]["id"]
+
+    def cancel(path_id: Any) -> Callable[[], Response]:
+        return lambda: client.delete(f"/api/paper/limit-orders/{path_id}")
+
+    assert_errors_match(
+        schema,
+        "delete",
+        "/api/paper/limit-orders/{order_id}",
+        [
+            (403, disabled(cancel(order_id))),
+            (404, cancel(999)),
+            (409, lambda: (cancel(order_id)(), cancel(order_id)())[1]),
+            (422, cancel("x")),
+            (429, over_limit(write_limiter, cancel(999))),
+        ],
+    )

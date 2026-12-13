@@ -61,7 +61,8 @@ class Trade(Base):
     symbol: Mapped[str] = mapped_column(String(20))
     side: Mapped[str] = mapped_column(String(4))  # "buy" or "sell"
     order_type: Mapped[str] = mapped_column(String(6))  # "market" or "limit"
-    # Set by limit order fills (SPEC 17.9); the limit order table comes with that feature.
+    # Set by limit order fills (SPEC 17.9). No foreign key: a reset deletes the trades but
+    # keeps the limit orders as history.
     limit_order_id: Mapped[int | None] = mapped_column(Integer, default=None)
     quantity: Mapped[Decimal] = mapped_column(DecimalString)
     price: Mapped[Decimal] = mapped_column(DecimalString)
@@ -89,3 +90,29 @@ class EquitySnapshot(Base):
     time_ms: Mapped[int] = mapped_column(BigInteger)
     equity_eur: Mapped[Decimal] = mapped_column(DecimalString)
     cash_eur: Mapped[Decimal] = mapped_column(DecimalString)
+
+
+class LimitOrder(Base):
+    """A buy or sell waiting for its price (SPEC 17.9); its money or quantity stays reserved."""
+
+    __tablename__ = "paper_limit_orders"
+    # Open orders are loaded per status at startup and listed per pair.
+    __table_args__ = (Index("ix_paper_limit_orders_status_symbol", "status", "symbol"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("paper_accounts.id"))
+    symbol: Mapped[str] = mapped_column(String(20))
+    side: Mapped[str] = mapped_column(String(4))  # "buy" or "sell"
+    limit_price: Mapped[Decimal] = mapped_column(DecimalString)
+    quantity: Mapped[Decimal] = mapped_column(DecimalString)
+    # Worked out when the order is placed and charged exactly so when it fills.
+    notional: Mapped[Decimal] = mapped_column(DecimalString)
+    fee: Mapped[Decimal] = mapped_column(DecimalString)
+    # A buy's notional + fee, held in VirtualAccount.reserved_cash; 0 for a sell, whose
+    # quantity is held in Position.reserved_quantity instead.
+    reserved_eur: Mapped[Decimal] = mapped_column(DecimalString)
+    status: Mapped[str] = mapped_column(String(9), default="open")  # open, filled, cancelled
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    filled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    trade_id: Mapped[int | None] = mapped_column(Integer, default=None)

@@ -538,6 +538,14 @@ h2 {
   color: #a371f7;
 }
 
+.chart-notes li.is-buy {
+  color: var(--green);
+}
+
+.chart-notes li.is-sell {
+  color: var(--red);
+}
+
 /* Chart notes: adding and editing */
 
 .note-button {
@@ -1972,6 +1980,9 @@ button.tag-chip[aria-pressed="true"] {
 .paper-reset-confirm[hidden],
 .paper-table[hidden],
 .paper-mode[hidden],
+.paper-field[hidden],
+.paper-reservation[hidden],
+.paper-limit-orders[hidden],
 .paper-position-empty[hidden] {
   display: none;
 }
@@ -2092,6 +2103,18 @@ button.tag-chip[aria-pressed="true"] {
 .paper-available {
   margin: 0;
   font-size: 12px;
+}
+
+.paper-reservation {
+  margin: 0;
+  max-width: 420px;
+  padding: 6px 10px;
+  font-size: 12px;
+  border-left: 3px solid var(--yellow);
+}
+
+.paper-limit-orders .note-button {
+  padding: 2px 8px;
 }
 
 .paper-form-actions {

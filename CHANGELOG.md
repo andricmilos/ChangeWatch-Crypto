@@ -5,6 +5,26 @@ Sve značajne promene u projektu beleže se u ovom fajlu.
 Format prati [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), a verzije
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] – 2026-12-13
+
+### Added
+
+- Virtuelno trgovanje sa izmišljenim evrima po živim Binance cenama, na jednom zajedničkom
+  nalogu; ništa se ne šalje berzi i svuda piše „VIRTUELNO“.
+- Tržišni nalozi kupovine i prodaje sa pregledom pre potvrde, približnom naknadom i
+  minimalnim iznosom naloga.
+- Limit nalozi: „kupi kad cena padne na…“ i „prodaj kad dostigne…“. Novac (sa naknadom) ili
+  količina se rezervišu dok se nalog ne izvrši ili ne otkaže, izvršenje je po limit ceni i
+  tačno jednom, najviše 20 otvorenih naloga, a lista otvorenih naloga ima dugme „Otkaži“.
+- Pozicije sa prosečnom nabavnom cenom, ostvareni i neostvareni dobitak/gubitak i vrednost
+  naloga koja se osvežava uživo.
+- Istorija trgovanja i grafikon vrednosti naloga (24h, 7 dana, sve).
+- Izvršene virtuelne trgovine prikazane su na grafikonu para kao markeri „K“ i „P“, uz
+  prekidač „Trgovanje“.
+- Vraćanje virtuelnog naloga na početak, uz potvrdu; otvoreni limit nalozi se otkazuju.
+- Podešavanja `PAPER_TRADING_ENABLED`, `PAPER_STARTING_BALANCE`, `PAPER_FEE_PERCENT` i
+  `PAPER_MIN_ORDER_EUR`.
+
 ## [0.2.0] – 2026-12-09
 
 ### Added

@@ -12,7 +12,8 @@
 // Adding, editing and deleting only send the request: the list and the markers change when
 // the note_* message comes back over the WebSocket, so there is one path for every change.
 // Fired alerts (/api/alerts) load next to the notes with the same loadId, buffering and candle
-// rules, and alert_triggered adds a marker live. Notes and alerts share one markers object.
+// rules, and alert_triggered adds a marker live. Executed virtual trades (/api/paper/trades) do
+// the same with paper_trade, and paper_reset removes them. All share one markers object.
 
 const chartPanel = (() => {
   const elements = {
@@ -48,6 +49,25 @@ const chartPanel = (() => {
   const INTERVAL_MS = { "1m": 60_000, "5m": 300_000, "15m": 900_000, "1h": 3_600_000 };
   const MARKER_COLOR = "#d29922";
   const ALERT_COLOR = "#a371f7";
+  // K(upovina) below the candle, P(rodaja) above it, in the table's buy/sell colors.
+  const TRADE_SHAPES = {
+    buy: {
+      letter: "K",
+      word: "kupovina",
+      position: "belowBar",
+      shape: "arrowUp",
+      color: "#3fb950",
+    },
+    sell: {
+      letter: "P",
+      word: "prodaja",
+      position: "aboveBar",
+      shape: "arrowDown",
+      color: "#f85149",
+    },
+  };
+  // Newest virtual trades of the pair loaded for the chart; older ones are not drawn.
+  const TRADES_LIMIT = 200;
   const MARKERS_STORAGE_KEY = "changewatch.chartMarkers";
   const ALERT_SHAPES = {
     above: { arrow: "▲", word: "iznad", position: "belowBar", shape: "arrowUp" },
@@ -93,8 +113,13 @@ const chartPanel = (() => {
     alertsFromMs: null,
     alertsLoading: false,
     alertBuffer: [],
+    // id -> executed virtual trade of the selected pair (with time_ms added).
+    trades: new Map(),
+    tradesFromMs: null,
+    tradesLoading: false,
+    tradeBuffer: [],
     // Which markers the toggles above the chart show; remembered in localStorage.
-    show: { notes: true, alerts: true },
+    show: { notes: true, alerts: true, trades: true },
     // Candle time under the crosshair, so the hover list follows live note and alert changes.
     hoverTime: null,
     // Until /api/notes/config answers, the UI is read-only.
@@ -153,6 +178,7 @@ const chartPanel = (() => {
       handleKline() {},
       handleNoteMessage() {},
       handleAlertTriggered() {},
+      handlePaperMessage() {},
       setStale() {},
       selectInterval() {},
       getInterval() {
@@ -218,21 +244,22 @@ const chartPanel = (() => {
     series.update(bar);
     state.lastBarTime = bar.time;
     // A note or alert in a candle that had not started yet gets its marker once the candle exists.
-    if (newCandle && (state.notes.size > 0 || state.alerts.size > 0)) renderMarkers();
+    const hasMarkers = state.notes.size > 0 || state.alerts.size > 0 || state.trades.size > 0;
+    if (newCandle && hasMarkers) renderMarkers();
   }
 
-  // ---------- Markers (notes and fired alerts) ----------
+  // ---------- Markers (notes, fired alerts and virtual trades) ----------
 
-  const EMPTY_GROUP = { notes: [], alerts: [] };
+  const EMPTY_GROUP = { notes: [], alerts: [], trades: [] };
 
-  // candle time -> shown notes and alerts in that candle, each oldest first.
+  // candle time -> shown notes, alerts and trades in that candle, each oldest first.
   // Candles not on the chart are left out.
   function markersByCandle() {
     const groups = new Map();
     function add(kind, item) {
       const time = candleTime(item.time_ms);
       if (state.lastBarTime === null || time > state.lastBarTime) return;
-      if (!groups.has(time)) groups.set(time, { notes: [], alerts: [] });
+      if (!groups.has(time)) groups.set(time, { notes: [], alerts: [], trades: [] });
       groups.get(time)[kind].push(item);
     }
     const byTime = (a, b) => a.time_ms - b.time_ms || a.id - b.id;
@@ -241,6 +268,9 @@ const chartPanel = (() => {
     }
     if (state.show.alerts) {
       for (const alert of [...state.alerts.values()].sort(byTime)) add("alerts", alert);
+    }
+    if (state.show.trades) {
+      for (const trade of [...state.trades.values()].sort(byTime)) add("trades", trade);
     }
     return groups;
   }
@@ -261,6 +291,11 @@ const chartPanel = (() => {
     return { time, position, shape, color: ALERT_COLOR, text };
   }
 
+  function tradeMarker(time, trade) {
+    const { letter, position, shape, color } = TRADE_SHAPES[trade.side];
+    return { time, position, shape, color, text: letter };
+  }
+
   function formatEuro(value) {
     return `${formatPrice(value, false, state.symbol)} €`;
   }
@@ -268,12 +303,13 @@ const chartPanel = (() => {
   function renderMarkers() {
     const groups = markersByCandle();
     const list = [];
-    for (const [time, { notes, alerts }] of groups) {
+    for (const [time, { notes, alerts, trades }] of groups) {
       if (notes.length > 0) list.push(noteMarker(time, notes));
       for (const alert of alerts) list.push(alertMarker(time, alert));
+      for (const trade of trades) list.push(tradeMarker(time, trade));
     }
-    // Notes and alerts come from two sorted lists; the library needs one ascending list.
-    // The sort is stable, so within a candle the note marker stays before the alerts.
+    // Notes, alerts and trades come from separate sorted lists; the library needs one
+    // ascending list. The sort is stable, so within a candle the note marker stays first.
     list.sort((a, b) => a.time - b.time);
     markers.setMarkers(list);
     renderHoverList(groups.get(state.hoverTime) ?? EMPTY_GROUP);
@@ -286,7 +322,7 @@ const chartPanel = (() => {
     return time;
   }
 
-  function renderHoverList({ notes, alerts }) {
+  function renderHoverList({ notes, alerts, trades }) {
     const noteItems = notes.map((note) => {
       const item = document.createElement("li");
       const text = document.createElement("span");
@@ -306,7 +342,18 @@ const chartPanel = (() => {
       item.append(hoverTime(alert.time_ms), text);
       return item;
     });
-    const items = [...noteItems, ...alertItems];
+    const tradeItems = trades.map((trade) => {
+      const item = document.createElement("li");
+      item.className = `is-trade is-${trade.side}`;
+      const { letter, word } = TRADE_SHAPES[trade.side];
+      const text = document.createElement("span");
+      text.textContent =
+        `${letter} – virtuelna ${word} ${formatQuantity(trade.quantity, state.symbol)} ` +
+        `po ${formatEuro(trade.price)}`;
+      item.append(hoverTime(trade.time_ms), text);
+      return item;
+    });
+    const items = [...noteItems, ...alertItems, ...tradeItems];
     elements.notes.replaceChildren(...items);
     elements.notes.hidden = items.length === 0;
   }
@@ -323,6 +370,10 @@ const chartPanel = (() => {
     state.alertsFromMs = null;
     state.alertsLoading = true;
     state.alertBuffer = [];
+    state.trades = new Map();
+    state.tradesFromMs = null;
+    state.tradesLoading = true;
+    state.tradeBuffer = [];
     renderHoverList(EMPTY_GROUP);
     renderNotePanel();
   }
@@ -332,6 +383,8 @@ const chartPanel = (() => {
     state.noteBuffer = [];
     state.alertsLoading = false;
     state.alertBuffer = [];
+    state.tradesLoading = false;
+    state.tradeBuffer = [];
   }
 
   function renderMarkerButtons() {
@@ -420,6 +473,66 @@ const chartPanel = (() => {
     }
     if (state.alertsFromMs === null) return;
     applyAlert(alert);
+    renderMarkers();
+  }
+
+  // ---------- Virtual trades ----------
+
+  function applyTrade(trade) {
+    if (!(trade.side in TRADE_SHAPES)) return;
+    const timeMs = parseUtc(trade.executed_at);
+    const forChart =
+      trade.symbol === state.symbol &&
+      state.tradesFromMs !== null &&
+      Number.isFinite(timeMs) &&
+      timeMs >= state.tradesFromMs;
+    if (forChart) state.trades.set(trade.id, { ...trade, time_ms: timeMs });
+  }
+
+  async function loadTrades(symbol, loadId, fromMs) {
+    let body;
+    try {
+      const params = new URLSearchParams({ symbol, limit: String(TRADES_LIMIT) });
+      const response = await fetch(`/api/paper/trades?${params}`);
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      body = await response.json();
+    } catch (error) {
+      if (loadId !== state.loadId) return;
+      // The chart, notes and alerts still work; only the trade markers are missing.
+      console.warn(`Could not load virtual trades for ${symbol}`, error);
+      state.tradesLoading = false;
+      state.tradeBuffer = [];
+      return;
+    }
+    if (loadId !== state.loadId) return;
+
+    state.tradesFromMs = fromMs;
+    state.trades = new Map();
+    for (const trade of body.items) applyTrade(trade);
+    state.tradesLoading = false;
+    const buffered = state.tradeBuffer;
+    state.tradeBuffer = [];
+    for (const message of buffered) applyPaperMessage(message);
+    renderMarkers();
+  }
+
+  function applyPaperMessage(message) {
+    if (message.type === "paper_reset") {
+      // A reset deletes the whole history.
+      state.trades = new Map();
+    } else if (message.type === "paper_trade") {
+      applyTrade(message.data);
+    }
+  }
+
+  // paper_trade adds a marker; paper_reset removes them all.
+  function handlePaperMessage(message) {
+    if (state.tradesLoading) {
+      state.tradeBuffer.push(message);
+      return;
+    }
+    if (state.tradesFromMs === null) return;
+    applyPaperMessage(message);
     renderMarkers();
   }
 
@@ -845,6 +958,7 @@ const chartPanel = (() => {
       const fromMs = bars[0].time * 1000;
       loadNotes(symbol, loadId, fromMs);
       loadAlerts(symbol, loadId, fromMs);
+      loadTrades(symbol, loadId, fromMs);
     } else {
       stopMarkerLoading();
     }
@@ -990,6 +1104,7 @@ const chartPanel = (() => {
     handleKline,
     handleNoteMessage,
     handleAlertTriggered,
+    handlePaperMessage,
     setStale,
     selectInterval,
     getInterval,

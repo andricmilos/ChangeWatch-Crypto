@@ -86,6 +86,13 @@ def test_dashboard_has_virtual_trading_panel(client):
     assert '<div id="paper-reset" class="paper-reset" hidden>' in html
     assert "Potvrdi – virtuelno" in html
     assert 'data-equity-period="all"' in html
+    # Limit orders: order type switch, price field, reservation and the open orders list.
+    assert 'data-order-type="limit"' in html
+    assert '<label id="paper-limit-field" class="paper-field" hidden>' in html
+    assert 'id="paper-reservation"' in html
+    assert '<div id="paper-limit-orders" class="paper-limit-orders" hidden>' in html
+    # Executed virtual trades can be shown on the chart.
+    assert 'data-marker-kind="trades"' in html
     for symbol in ["BTCEUR", "ADAEUR"]:
         assert f'<option value="{symbol}">' in html
     # Before app.js, which calls paperPanel.

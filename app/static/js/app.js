@@ -421,9 +421,13 @@ function handleMessage(message) {
       orderBookPanel.handleError(message.data.detail);
       break;
     case "paper_account_updated":
+    case "paper_limit_order_updated":
+      paperPanel.handleMessage(message);
+      break;
     case "paper_trade":
     case "paper_reset":
       paperPanel.handleMessage(message);
+      chartPanel.handlePaperMessage(message);
       break;
     default:
       break;

@@ -52,6 +52,10 @@
         </select>
       </label>
       {% endif %}
+      <div class="button-group paper-type" role="group" aria-label="Vrsta naloga">
+        <button type="button" class="toggle" data-order-type="market" aria-pressed="true">Tržišni</button>
+        <button type="button" class="toggle" data-order-type="limit" aria-pressed="false">Limit</button>
+      </div>
       <div class="button-group paper-side" role="group" aria-label="Strana naloga">
         <button type="button" class="toggle" data-side="buy" aria-pressed="true">Kupi</button>
         <button type="button" class="toggle" data-side="sell" aria-pressed="false">Prodaj</button>
@@ -65,9 +69,16 @@
         <input id="paper-amount" name="amount" type="text" inputmode="decimal" autocomplete="off"
                placeholder="npr. 250">
       </label>
+      <label id="paper-limit-field" class="paper-field" hidden>
+        Limit cena (EUR)
+        <input id="paper-limit-price" name="limit_price" type="text" inputmode="decimal"
+               autocomplete="off" placeholder="npr. 65000">
+      </label>
+      <p id="paper-limit-hint" class="paper-available note-muted" hidden></p>
       <p id="paper-available" class="paper-available note-muted"></p>
+      <p id="paper-reservation" class="paper-reservation" hidden></p>
       <div class="paper-form-actions">
-        <button type="submit" class="note-button">Pregled</button>
+        <button type="submit" id="paper-submit" class="note-button">Pregled</button>
         <button type="button" id="paper-sell-all" class="note-button" hidden>Prodaj sve</button>
       </div>
 
@@ -105,6 +116,28 @@
       <p id="paper-equity-message" class="note-muted" hidden></p>
     </div>
     {% endif %}
+  </div>
+
+  <div id="paper-limit-orders" class="paper-limit-orders" hidden>
+    <h3>Otvoreni limit nalozi{% if paper_pair %} – {{ paper_pair.display_symbol }}{% endif %}</h3>
+    <p id="paper-limit-empty" class="note-muted">Nema otvorenih limit naloga.</p>
+    <div class="table-wrap">
+      <table class="markets paper-table" id="paper-limit-table" hidden>
+        <thead>
+          <tr>
+            <th>Postavljen</th>
+            <th>Par</th>
+            <th>Strana</th>
+            <th class="num">Količina</th>
+            <th class="num">Limit cena</th>
+            <th class="num">Rezervisano</th>
+            <th><span class="visually-hidden">Akcije</span></th>
+          </tr>
+        </thead>
+        <tbody id="paper-limit-body"></tbody>
+      </table>
+    </div>
+    <p id="paper-limit-error" class="note-error" role="alert" hidden></p>
   </div>
 
   {% if not paper_pair %}

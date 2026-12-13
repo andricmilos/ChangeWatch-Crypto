@@ -109,6 +109,15 @@ wallet and no real money. The account is shared by every visitor.
   moment, so it can differ slightly from the preview. A preview is dropped when the form or the
   shared account changes. Errors from the server ("Nedovoljno sredstava", stale price, too many
   requests) appear under the form.
+- **Limit orders:** "Tržišni"/"Limit" in the form. A limit order adds a "Limit cena" and is
+  placed at once with "Postavi limit – virtuelno": a buy fills when the ask falls to the limit
+  ("kupi BTC kad cena padne na 65.000"), a sell when the bid rises to it ("prodaj kad dostigne
+  75.000"), always at the limit price and as a whole. Until then a buy reserves its value plus
+  fee and a sell its quantity; the form shows what will be reserved, and reserved cash or
+  quantity cannot be used by another order. A limit the market has already reached is refused
+  (use a market order). At most 20 orders can be open; "Otvoreni limit nalozi" lists them
+  with an "Otkaži" button that frees the reservation. Orders are checked on every live price
+  (a stale price never fills one), are filled exactly once, and survive a restart.
 - **Positions:** quantity, average price (buy fees included), current price, value and the
   unrealized result in EUR and %; a position whose price is not live is greyed out.
 - **Trade history:** the last 50 trades with time, side, quantity, price, fee and the total
@@ -116,11 +125,16 @@ wallet and no real money. The account is shared by every visitor.
 - **Account value chart:** equity snapshots (every 5 minutes and after each order) for 24h, 7d
   or everything.
 - **"Vrati na početak"** resets the account to `PAPER_STARTING_BALANCE` after a confirmation
-  that explains positions and history are deleted for everyone.
+  that explains positions and history are deleted for everyone; open limit orders are
+  cancelled.
+- **Chart markers:** executed virtual trades appear on the pair's chart as "K" (buy, below the
+  candle) and "P" (sell, above it); the "Trgovanje" toggle next to "Beleške" and "Alerti"
+  hides them.
 
 Everything updates live over the WebSocket (`paper_account_updated`, `paper_trade`,
-`paper_reset`) and is loaded again after a reconnect. The pair page shows the position in that
-pair with "Kupi – virtuelno" and "Prodaj – virtuelno" buttons that open the same form for it.
+`paper_limit_order_updated`, `paper_reset`) and is loaded again after a reconnect. The pair
+page shows the position in that pair with "Kupi – virtuelno" and "Prodaj – virtuelno" buttons
+that open the same form for it, and that pair's open limit orders.
 With `PAPER_TRADING_ENABLED=false` the form, the buttons and the reset are hidden and the
 panel says "Virtuelno trgovanje je isključeno"; positions and history stay readable.
 
@@ -140,7 +154,9 @@ MarketDataService ── keeps the latest state, drops duplicates
 EventBus ── one bounded queue + one worker task per subscriber
       ├─► [latest   queue] ─► worker ─► browser_broadcast  (WebSocket to browsers)
       ├─► [keep_all queue] ─► worker ─► candle_storage     (database)
-      └─► [keep_all queue] ─► worker ─► alerts             (price alerts)
+      ├─► [keep_all queue] ─► worker ─► alerts             (price alerts)
+      ├─► [latest   queue] ─► worker ─► paper_valuation    (virtual account value)
+      └─► [keep_all queue] ─► worker ─► paper_limit_orders (virtual limit orders)
 ```
 
 (*) Except when a `keep_all` queue is full, see below. Order books take their own path
@@ -154,9 +170,10 @@ in the browser. What happens when a subscriber falls behind depends on its queue
   connection gets the current price instead of a backlog of old ones. Closed candles have
   their own key and are never replaced by the next candle. If the queue is full of different
   pairs, the oldest waiting event is dropped.
-- **`keep_all`** (database, alerts): every event is kept, in order. When the queue is full,
-  `publish` waits up to 1 s for room (backpressure); if there is still none, the event is
-  dropped, counted as `dropped` and logged as an error.
+- **`keep_all`** (database, alerts, limit orders): every event is kept, in order, so even a
+  short price spike reaches an alert or limit order. When the queue is full, `publish` waits
+  up to 1 s for room (backpressure); if there is still none, the event is dropped, counted as
+  `dropped` and logged as an error.
 
 Queue sizes come from `EVENT_QUEUE_SIZE_LATEST` (default 100) and
 `EVENT_QUEUE_SIZE_KEEP_ALL` (default 1000). `GET /api/status` lists every queue under

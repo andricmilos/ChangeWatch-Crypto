@@ -1,5 +1,5 @@
 from collections.abc import Awaitable
-from typing import Annotated, Any
+from typing import Annotated, Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 
@@ -11,6 +11,10 @@ from app.schemas.paper import (
     AccountView,
     EquityList,
     EquityPoint,
+    LimitOrderIn,
+    LimitOrderList,
+    LimitOrderOut,
+    LimitOrderResult,
     MarketOrderIn,
     MarketOrderResult,
     OrderPreview,
@@ -22,6 +26,9 @@ from app.schemas.paper import (
 )
 from app.services.paper_math import OrderRejected
 from app.services.paper_trading_service import (
+    LIMIT_ORDER_NOT_FOUND,
+    LIMIT_ORDER_NOT_OPEN,
+    MAX_OPEN_LIMIT_ORDERS,
     TRADING_DISABLED,
     OrderRequest,
     PaperTradingService,
@@ -48,6 +55,18 @@ ORDER_ERRORS: dict[int | str, dict[str, Any]] = {
         "Podaci za BTCEUR nisu sveži – nalog nije izvršen",
     ),
 }
+LIMIT_ORDER_ERRORS: dict[int | str, dict[str, Any]] = {
+    **ORDER_ERRORS,
+    400: error_response(
+        "Not enough cash or quantity, no position, below the minimum order, or already "
+        f"{MAX_OPEN_LIMIT_ORDERS} open limit orders.",
+        "Nedovoljno sredstava",
+    ),
+    422: validation_or_error(
+        "As for a market order, plus a limit_price <= 0, with more decimals than the pair's "
+        "prices, or one the market has already reached (use a market order then)."
+    ),
+}
 VIRTUAL_NOTE = "VIRTUAL: made-up EUR, nothing is sent to the exchange."
 TimeMs = Annotated[
     int | None,
@@ -72,7 +91,7 @@ async def run[T](action: Awaitable[T]) -> T:
         raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc
 
 
-def to_request(payload: MarketOrderIn) -> OrderRequest:
+def to_request(payload: MarketOrderIn | LimitOrderIn) -> OrderRequest:
     return OrderRequest(
         symbol=payload.symbol,
         side=payload.side,
@@ -153,6 +172,74 @@ async def preview_market_order(payload: MarketOrderIn, service: PaperService) ->
 
 
 @router.get(
+    "/limit-orders",
+    response_model=LimitOrderList,
+    summary="Virtual limit orders",
+    description=(
+        "Newest first. status=open (the default) lists the orders still waiting for their "
+        f"price; all lists every status. {VIRTUAL_NOTE}"
+    ),
+    responses={
+        404: UNKNOWN_SYMBOL,
+        422: validation_or_error("Unknown status, or limit outside 1-200."),
+    },
+)
+async def get_limit_orders(
+    service: PaperService,
+    status: Literal["open", "filled", "cancelled", "all"] = "open",
+    symbol: str | None = None,
+    limit: Annotated[int, Query(ge=1, le=200)] = 50,
+) -> LimitOrderList:
+    normalized = (
+        None if symbol is None else normalize_symbol(symbol, service.settings.supported_symbols)
+    )
+    orders = await service.limit_orders(None if status == "all" else status, normalized, limit)
+    return LimitOrderList(items=[LimitOrderOut.model_validate(order) for order in orders])
+
+
+@router.post(
+    "/limit-orders",
+    response_model=LimitOrderResult,
+    status_code=201,
+    dependencies=WriteGuards,
+    summary="Place a virtual limit order",
+    description=(
+        'A market order\'s body plus "limit_price". A buy fills when the ask falls to the '
+        "limit, a sell when the bid rises to it (last when a pair has no bid/ask), always at "
+        "the limit price and as a whole. Until then a buy reserves its value plus fee and a "
+        "sell its quantity; reserved cash or quantity cannot be used by another order. At "
+        f"most {MAX_OPEN_LIMIT_ORDERS} open orders. Every browser receives "
+        "paper_limit_order_updated and paper_account_updated messages, and on the fill also "
+        f"paper_trade. {VIRTUAL_NOTE}"
+    ),
+    responses=LIMIT_ORDER_ERRORS,
+)
+async def place_limit_order(payload: LimitOrderIn, service: PaperService) -> LimitOrderResult:
+    return await run(service.place_limit_order(to_request(payload), payload.limit_price))
+
+
+@router.delete(
+    "/limit-orders/{order_id}",
+    response_model=LimitOrderResult,
+    dependencies=WriteGuards,
+    summary="Cancel a virtual limit order",
+    description=(
+        "Cancels an open limit order and frees its reserved cash or quantity. Every browser "
+        f"receives paper_limit_order_updated and paper_account_updated messages. {VIRTUAL_NOTE}"
+    ),
+    responses={
+        403: TRADING_FORBIDDEN,
+        404: error_response("No limit order with this id.", LIMIT_ORDER_NOT_FOUND),
+        409: error_response("The order is already filled or cancelled.", LIMIT_ORDER_NOT_OPEN),
+        422: validation_or_error("The id is not an integer."),
+        429: RATE_LIMITED,
+    },
+)
+async def cancel_limit_order(order_id: int, service: PaperService) -> LimitOrderResult:
+    return await run(service.cancel_limit_order(order_id))
+
+
+@router.get(
     "/trades",
     response_model=TradeList,
     summary="Virtual trade history",
@@ -206,8 +293,9 @@ async def get_equity(
     dependencies=WriteGuards,
     summary="Reset the virtual account",
     description=(
-        'Needs {"confirm": true}. Sets the cash back to PAPER_STARTING_BALANCE and deletes '
-        "every position, trade and equity snapshot. The account is shared by every visitor. "
+        'Needs {"confirm": true}. Sets the cash back to PAPER_STARTING_BALANCE, cancels every '
+        "open limit order and deletes every position, trade and equity snapshot. The account "
+        "is shared by every visitor. "
         f"Every browser receives paper_reset and paper_account_updated messages. {VIRTUAL_NOTE}"
     ),
     responses={

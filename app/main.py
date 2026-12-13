@@ -133,6 +133,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.paper_service = paper_service
     # "latest": a valuation only needs to know that a held pair's price moved.
     service.subscribe(paper_service.handle_event, name="paper_valuation", policy="latest")
+    # "keep_all": a short price spike must still fill the limit orders it reaches.
+    service.subscribe(
+        paper_service.handle_limit_event, name="paper_limit_orders", policy="keep_all"
+    )
     paper_service.start()
     # In the background: startup must not wait for Binance, and the decimals are optional.
     precision_task = asyncio.create_task(precision_service.run())
