@@ -27,6 +27,7 @@ from app.api.routes_history import router as history_router
 from app.api.routes_market import router as market_router
 from app.api.routes_notes import router as notes_router
 from app.api.routes_pairs import pairs_router, tags_router
+from app.api.routes_paper import router as paper_router
 from app.api.routes_status import router as status_router
 from app.api.routes_watchlist import router as watchlist_router
 from app.config import get_settings, settings_summary
@@ -47,6 +48,7 @@ from app.services.history_service import HistoryService
 from app.services.market_data_service import MarketDataService, MarketEvent
 from app.services.orderbook_service import OrderBookService
 from app.services.pair_stats_service import PairStatsService
+from app.services.paper_trading_service import PaperTradingService
 from app.services.precision_service import PrecisionService
 from app.services.rest_fallback import RestFallbackPoller
 from app.services.runtime_stats import RuntimeStats
@@ -124,6 +126,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         get_settings().supported_symbols,
     )
     app.state.precision_service = precision_service
+    paper_service = PaperTradingService(
+        SessionLocal, service, get_settings(), precision_service, manager
+    )
+    await paper_service.ensure_account()
+    app.state.paper_service = paper_service
     # In the background: startup must not wait for Binance, and the decimals are optional.
     precision_task = asyncio.create_task(precision_service.run())
     yield
@@ -162,6 +169,13 @@ OPENAPI_TAGS = [
     {"name": "tags", "description": "Colored labels the user creates and gives to pairs."},
     {"name": "pairs", "description": "Tags and a short note per pair, shared by every visitor."},
     {"name": "export", "description": "Download candles, notes and alerts as CSV files."},
+    {
+        "name": "paper",
+        "description": (
+            "VIRTUAL trading with made-up EUR at live prices; no order is ever sent to the "
+            "exchange. One account shared by every visitor."
+        ),
+    },
     {"name": "status", "description": "Runtime diagnostics of the server."},
 ]
 
@@ -189,6 +203,7 @@ app.include_router(notes_router)
 app.include_router(tags_router)
 app.include_router(pairs_router)
 app.include_router(export_router)
+app.include_router(paper_router)
 app.include_router(websocket_router)
 
 

@@ -1,0 +1,265 @@
+from collections.abc import AsyncIterator, Callable
+from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+from httpx import Response
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+from sqlalchemy.pool import StaticPool
+
+from app.api.dependencies import get_paper_service
+from app.api.rate_limit import write_limiter
+from app.config import Settings
+from app.database import Base
+from app.main import app
+from app.schemas.market import MarketTicker
+from app.services.market_data_service import MarketDataService
+from app.services.paper_trading_service import PaperTradingService
+from tests.test_openapi import assert_errors_match, over_limit
+
+BUY = {"symbol": "BTCEUR", "side": "buy", "amount_eur": "1000"}
+
+
+@pytest.fixture
+async def session_factory() -> AsyncIterator[async_sessionmaker[AsyncSession]]:
+    # In-memory SQLite (StaticPool: one shared connection), so tests never touch
+    # data/changewatch.db.
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:", poolclass=StaticPool)
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+    yield async_sessionmaker(engine, expire_on_commit=False)
+    await engine.dispose()
+
+
+@pytest.fixture
+def settings() -> Settings:
+    return Settings(_env_file=None)
+
+
+@pytest.fixture
+async def market_service(settings) -> MarketDataService:
+    # Never started, so there is no Binance connection; the ticker is fed in directly.
+    service = MarketDataService(settings)
+    service.client.status = "connected"
+    service.client.last_message_at = datetime.now(UTC)
+    await service.handle_ticker(
+        MarketTicker(
+            symbol="BTCEUR",
+            display_symbol="BTC/EUR",
+            last_price=Decimal("49950"),
+            bid_price=Decimal("49900"),
+            ask_price=Decimal("50000"),
+            event_time=datetime.now(UTC),
+        )
+    )
+    return service
+
+
+@pytest.fixture
+def client(session_factory, market_service, settings):
+    paper = PaperTradingService(session_factory, market_service, settings)
+    original_overrides = dict(app.dependency_overrides)
+    app.dependency_overrides[get_paper_service] = lambda: paper
+    # No `with` block: the lifespan (real Binance client, real database) does not start.
+    yield TestClient(app)
+    app.dependency_overrides.clear()
+    app.dependency_overrides.update(original_overrides)
+
+
+def order(client: TestClient, **body: Any) -> Response:
+    return client.post("/api/paper/orders/market", json={**BUY, **body})
+
+
+def test_market_buy_returns_201_with_trade_and_account(client):
+    response = order(client)
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["virtual"] is True
+    assert body["trade"]["virtual"] is True
+    assert body["account"]["virtual"] is True
+    assert body["trade"]["side"] == "buy"
+    assert body["trade"]["price"] == "50000"
+    assert body["trade"]["price_source"] == "ask"
+    # No stepSize loaded here, so the step is 0.00000001 (SPEC 17.4).
+    assert body["trade"]["quantity"] == "0.01998001"
+    assert body["account"]["cash_balance"] == "9000.00"
+
+
+def test_market_sell_all(client):
+    order(client)
+
+    response = order(client, side="sell", amount_eur=None, all=True)
+
+    assert response.status_code == 201
+    assert response.json()["trade"]["price_source"] == "bid"
+    assert client.get("/api/paper/positions").json() == {"virtual": True, "items": []}
+
+
+def test_amount_accepts_a_json_number(client):
+    assert order(client, amount_eur=1000).status_code == 201
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"symbol": "XRPEUR"},
+        {"side": "hold"},
+        {"amount_eur": "0"},
+        {"amount_eur": "-5"},
+        {"amount_eur": "10.001"},
+        {"amount_eur": "1000000001"},
+        {"amount_eur": "NaN"},
+        {"quantity": "0.01"},  # both amount_eur and quantity
+        {"amount_eur": None},  # neither
+        {"all": True},  # all on a buy
+        {"side": "sell", "amount_eur": None},  # neither quantity nor all
+        {"side": "sell", "amount_eur": None, "quantity": "0.01", "all": True},
+        {"side": "sell", "amount_eur": None, "quantity": "0.000000001"},
+    ],
+)
+def test_invalid_order_is_422(client, body):
+    assert order(client, **body).status_code == 422
+
+
+def test_quantity_below_one_step_is_422(client):
+    response = order(client, amount_eur=None, quantity="0.000000001")
+
+    assert response.status_code == 422
+
+
+def test_business_rule_errors_are_400(client):
+    assert order(client, amount_eur="20000").json() == {"detail": "Nedovoljno sredstava"}
+    assert order(client, amount_eur="5").json() == {"detail": "Najmanji nalog je 10,00 EUR"}
+    sell = order(client, side="sell", amount_eur=None, quantity="1")
+    assert sell.status_code == 400
+
+
+def test_stale_price_is_503(client, market_service):
+    market_service.client.last_message_at = datetime.now(UTC) - timedelta(minutes=5)
+
+    response = order(client)
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "Podaci za BTCEUR nisu sveži – nalog nije izvršen"}
+
+
+def test_preview_does_not_change_the_account(client):
+    response = client.post("/api/paper/preview", json=BUY)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["virtual"] is True
+    assert (body["price"], body["price_source"], body["quantity"]) == ("50000", "ask", "0.01998001")
+    assert (body["fee"], body["cash_change"]) == ("1.00", "-1000.00")
+    account = client.get("/api/paper/account").json()
+    assert account["cash_balance"] == "10000.00"
+    assert client.get("/api/paper/trades").json() == {"virtual": True, "items": []}
+
+
+def test_trades_newest_first(client):
+    order(client, amount_eur="100")
+    order(client, amount_eur="200")
+
+    items = client.get("/api/paper/trades").json()["items"]
+    assert [item["notional"] for item in items] == ["199.80", "99.90"]
+    assert len(client.get("/api/paper/trades", params={"limit": 1}).json()["items"]) == 1
+
+
+@pytest.mark.parametrize("params", [{"limit": 0}, {"limit": 201}, {"before_id": "x"}])
+def test_trades_bad_query_is_422(client, params):
+    assert client.get("/api/paper/trades", params=params).status_code == 422
+
+
+def test_trades_unknown_symbol_is_404(client):
+    assert client.get("/api/paper/trades", params={"symbol": "XRPEUR"}).status_code == 404
+
+
+def test_reset(client):
+    order(client)
+
+    response = client.post("/api/paper/reset", json={"confirm": True})
+
+    assert response.status_code == 200
+    assert response.json()["cash_balance"] == "10000.00"
+    assert response.json()["virtual"] is True
+    assert client.get("/api/paper/trades").json()["items"] == []
+
+
+@pytest.mark.parametrize("body", [None, {}, {"confirm": False}, {"confirm": "yes"}])
+def test_reset_without_confirm_is_422(client, body):
+    order(client)
+
+    assert client.post("/api/paper/reset", json=body).status_code == 422
+    assert client.get("/api/paper/account").json()["cash_balance"] == "9000.00"
+
+
+def test_config(client):
+    assert client.get("/api/paper/config").json() == {
+        "virtual": True,
+        "enabled": True,
+        "starting_balance": "10000",
+        "fee_percent": "0.1",
+        "min_order_eur": "10",
+    }
+
+
+@pytest.mark.parametrize("settings", [Settings(_env_file=None, paper_trading_enabled=False)])
+def test_switched_off_server_rejects_changes_but_reads(client, settings):
+    assert order(client).status_code == 403
+    assert client.post("/api/paper/preview", json=BUY).status_code == 403
+    assert client.post("/api/paper/reset", json={"confirm": True}).status_code == 403
+    assert client.get("/api/paper/account").status_code == 200
+    assert client.get("/api/paper/config").json()["enabled"] is False
+
+
+@pytest.mark.parametrize("settings", [Settings(_env_file=None, paper_trading_enabled=False)])
+def test_switched_off_does_not_use_up_the_rate_limit(client, settings):
+    for _ in range(write_limiter.max_requests + 1):
+        assert order(client).status_code == 403
+
+
+def test_responses_are_not_cached(client):
+    for path in ("/api/paper/account", "/api/paper/positions", "/api/paper/trades"):
+        assert client.get(path).headers["cache-control"] == "no-store"
+
+
+def test_market_order_errors_match_documentation(client):
+    schema = client.get("/openapi.json").json()
+
+    def send(**body: Any) -> Callable[[], Response]:
+        return lambda: order(client, **body)
+
+    def stale() -> Response:
+        market = app.dependency_overrides[get_paper_service]().market_service
+        saved = market.client.last_message_at
+        market.client.last_message_at = datetime.now(UTC) - timedelta(minutes=5)
+        try:
+            return order(client)
+        finally:
+            market.client.last_message_at = saved
+
+    def disabled() -> Response:
+        settings = app.dependency_overrides[get_paper_service]().settings
+        settings.paper_trading_enabled = False
+        try:
+            return order(client)
+        finally:
+            settings.paper_trading_enabled = True
+
+    for path in ("/api/paper/orders/market", "/api/paper/preview"):
+        assert_errors_match(
+            schema,
+            "post",
+            path,
+            [
+                (400, send(amount_eur="20000")),
+                (403, disabled),
+                (422, send(symbol="XRPEUR")),
+                (422, send(quantity="0.000000001", amount_eur=None)),
+                (429, over_limit(write_limiter, send())),
+                (503, stale),
+            ],
+        )

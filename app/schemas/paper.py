@@ -1,0 +1,225 @@
+from datetime import datetime
+from decimal import Decimal
+from typing import Annotated, Literal, Self
+
+from fastapi import HTTPException
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+
+from app.api.dependencies import normalize_symbol
+from app.config import get_settings
+from app.schemas.market import FRESHNESS_DESCRIPTION
+
+Side = Literal["buy", "sell"]
+PriceSource = Literal["ask", "bid", "last", "limit"]
+Freshness = Literal["live", "stale", "no_data"]
+MAX_ORDER_VALUE = Decimal("1000000000")
+PRICE_SOURCE_DESCRIPTION = (
+    "ask for a buy, bid for a sell; last when the pair has no bid/ask; limit for a limit order."
+)
+
+# allow_inf_nan is off by default for Decimal, so "NaN" and "Infinity" are rejected too.
+AmountEur = Annotated[
+    Decimal,
+    Field(
+        gt=0,
+        le=MAX_ORDER_VALUE,
+        decimal_places=2,
+        description="EUR to spend, fee included; at most 2 decimals.",
+        examples=["250.00"],
+    ),
+]
+Quantity = Annotated[
+    Decimal,
+    Field(
+        gt=0,
+        le=MAX_ORDER_VALUE,
+        decimal_places=8,
+        description="Quantity of the base asset; at most 8 decimals, rounded down to the step.",
+        examples=["0.0035"],
+    ),
+]
+
+
+class VirtualModel(BaseModel):
+    """Every paper response says it is virtual, so it is never mistaken for a real trade."""
+
+    virtual: Literal[True] = Field(
+        default=True, description="Always true: made-up money, nothing is sent to the exchange."
+    )
+
+
+class MarketOrderIn(BaseModel):
+    symbol: str = Field(
+        description="Supported pair; btceur, BTC-EUR and BTC/EUR are accepted too.",
+        examples=["BTCEUR"],
+    )
+    side: Side = Field(description="buy or sell.", examples=["buy"])
+    amount_eur: AmountEur | None = Field(
+        default=None, description="Buy only: EUR to spend, fee included."
+    )
+    quantity: Quantity | None = Field(
+        default=None, description="Quantity to buy (fee on top) or to sell."
+    )
+    all: bool = Field(default=False, description="Sell only: sell the whole available quantity.")
+
+    @field_validator("symbol")
+    @classmethod
+    def symbol_in_allowlist(cls, value: str) -> str:
+        # normalize_symbol raises a 404 meant for paths; in a request body it must be a 422.
+        try:
+            return normalize_symbol(value, get_settings().supported_symbols)
+        except HTTPException as exc:
+            raise ValueError(f"Unsupported symbol: {value}") from exc
+
+    @model_validator(mode="after")
+    def one_size_per_side(self) -> Self:
+        if self.side == "buy":
+            if self.all:
+                raise ValueError("all is only for a sell")
+            if (self.amount_eur is None) == (self.quantity is None):
+                raise ValueError("A buy needs exactly one of amount_eur and quantity")
+        else:
+            if self.amount_eur is not None:
+                raise ValueError("amount_eur is only for a buy")
+            if self.all == (self.quantity is not None):
+                raise ValueError("A sell needs exactly one of quantity and all")
+        return self
+
+
+class ResetIn(BaseModel):
+    confirm: Literal[True] = Field(
+        description="Must be true; positions and the whole history are deleted.",
+        examples=[True],
+    )
+
+
+class PaperConfig(VirtualModel):
+    enabled: bool = Field(description="False when PAPER_TRADING_ENABLED=false.", examples=[True])
+    starting_balance: Decimal = Field(description="EUR after a reset.", examples=["10000"])
+    fee_percent: Decimal = Field(
+        description="Approximate fee in percent of the trade value.", examples=["0.1"]
+    )
+    min_order_eur: Decimal = Field(description="Smallest trade value in EUR.", examples=["10"])
+
+
+class TradeOut(VirtualModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    id: int = Field(description="Trade id.", examples=[12])
+    symbol: str = Field(description="Pair in Binance format.", examples=["BTCEUR"])
+    side: Side = Field(description="buy or sell.", examples=["buy"])
+    order_type: Literal["market", "limit"] = Field(description="Order type.", examples=["market"])
+    quantity: Decimal = Field(description="Executed quantity.", examples=["0.00345"])
+    price: Decimal = Field(description="Execution price in EUR.", examples=["72310.00"])
+    price_source: PriceSource = Field(description=PRICE_SOURCE_DESCRIPTION, examples=["ask"])
+    notional: Decimal = Field(description="quantity × price, in EUR.", examples=["249.47"])
+    fee: Decimal = Field(description="Fee in EUR.", examples=["0.25"])
+    cash_change: Decimal = Field(
+        description="Change of the cash balance: negative for a buy.", examples=["-249.72"]
+    )
+    realized_pnl: Decimal | None = Field(
+        description="Sell only: proceeds minus the cost of the sold quantity.", examples=[None]
+    )
+    cash_after: Decimal = Field(description="Cash balance after the trade.", examples=["9750.28"])
+    executed_at: datetime = Field(
+        description="When the trade was executed.", examples=["2026-12-13T10:15:00Z"]
+    )
+
+
+class OrderPreview(VirtualModel):
+    """What a market order would do right now; nothing is executed or stored."""
+
+    symbol: str = Field(description="Pair in Binance format.", examples=["BTCEUR"])
+    side: Side = Field(description="buy or sell.", examples=["buy"])
+    quantity: Decimal = Field(description="Quantity that would be traded.", examples=["0.00345"])
+    price: Decimal = Field(description="Current execution price in EUR.", examples=["72310.00"])
+    price_source: PriceSource = Field(description=PRICE_SOURCE_DESCRIPTION, examples=["ask"])
+    notional: Decimal = Field(description="quantity × price, in EUR.", examples=["249.47"])
+    fee: Decimal = Field(description="Fee in EUR.", examples=["0.25"])
+    cash_change: Decimal = Field(
+        description="Change of the cash balance: negative for a buy.", examples=["-249.72"]
+    )
+    realized_pnl: Decimal | None = Field(
+        description="Sell only: proceeds minus the cost of the sold quantity.", examples=[None]
+    )
+    cash_after: Decimal = Field(description="Cash balance afterwards.", examples=["9750.28"])
+
+
+class AccountView(VirtualModel):
+    cash_balance: Decimal = Field(description="Cash in EUR.", examples=["9750.28"])
+    reserved_cash: Decimal = Field(
+        description="Cash held for open buy limit orders.", examples=["0.00"]
+    )
+    available_cash: Decimal = Field(
+        description="cash_balance - reserved_cash.", examples=["9750.28"]
+    )
+    positions_value: Decimal | None = Field(
+        description="Positions at the sell price; null when a pair has no price.",
+        examples=["249.10"],
+    )
+    equity: Decimal | None = Field(
+        description="cash_balance + positions_value; null when a pair has no price.",
+        examples=["9999.38"],
+    )
+    total_pnl: Decimal | None = Field(description="equity - starting_balance.", examples=["-0.62"])
+    total_pnl_percent: Decimal | None = Field(
+        description="total_pnl in percent of starting_balance.", examples=["-0.01"]
+    )
+    realized_pnl: Decimal = Field(
+        description="Sum of realized results since the last reset.", examples=["0.00"]
+    )
+    unrealized_pnl: Decimal | None = Field(
+        description="Sum of the positions' unrealized results.", examples=["-0.62"]
+    )
+    starting_balance: Decimal = Field(description="EUR at the last reset.", examples=["10000"])
+    reset_at: datetime | None = Field(
+        description="When the account was last reset; null if never.", examples=[None]
+    )
+    freshness: Freshness = Field(
+        description="Worst freshness of the positions' prices; live without positions. "
+        + FRESHNESS_DESCRIPTION,
+        examples=["live"],
+    )
+
+
+class PositionView(VirtualModel):
+    symbol: str = Field(description="Pair in Binance format.", examples=["BTCEUR"])
+    quantity: Decimal = Field(description="Quantity held.", examples=["0.00345"])
+    reserved_quantity: Decimal = Field(
+        description="Quantity held for open sell limit orders.", examples=["0"]
+    )
+    avg_price: Decimal = Field(
+        description="cost_basis / quantity, buy fees included; 8 decimals.",
+        examples=["72382.60869565"],
+    )
+    cost_basis: Decimal = Field(description="EUR paid, buy fees included.", examples=["249.72"])
+    price: Decimal | None = Field(
+        description="Current sell price; null when the pair has no price.", examples=["72200.00"]
+    )
+    price_source: Literal["bid", "last"] | None = Field(
+        description="bid, or last when the pair has no bid.", examples=["bid"]
+    )
+    market_value: Decimal | None = Field(
+        description="quantity × price, in EUR.", examples=["249.09"]
+    )
+    unrealized_pnl: Decimal | None = Field(
+        description="market_value - cost_basis; the fee of a future sell is not subtracted.",
+        examples=["-0.63"],
+    )
+    unrealized_pnl_percent: Decimal | None = Field(
+        description="unrealized_pnl in percent of cost_basis.", examples=["-0.25"]
+    )
+    freshness: Freshness = Field(description=FRESHNESS_DESCRIPTION, examples=["live"])
+
+
+class MarketOrderResult(VirtualModel):
+    trade: TradeOut
+    account: AccountView
+
+
+class PositionList(VirtualModel):
+    items: list[PositionView]
+
+
+class TradeList(VirtualModel):
+    items: list[TradeOut]

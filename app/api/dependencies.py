@@ -14,8 +14,9 @@ from app.services.runtime_stats import RuntimeStats
 from app.websocket.manager import ConnectionManager
 
 if TYPE_CHECKING:
-    # Only for the type hint: alert schemas import normalize_symbol from this module.
+    # Only for the type hints: alert and paper schemas import normalize_symbol from this module.
     from app.services.alert_service import AlertService
+    from app.services.paper_trading_service import PaperTradingService
 
 
 # HTTPConnection (not Request) so the same dependencies work in HTTP and WebSocket routes.
@@ -54,6 +55,10 @@ def get_runtime_stats(connection: HTTPConnection) -> RuntimeStats:
 
 def get_alert_service(connection: HTTPConnection) -> "AlertService":
     return connection.app.state.alert_service
+
+
+def get_paper_service(connection: HTTPConnection) -> "PaperTradingService":
+    return connection.app.state.paper_service
 
 
 def parse_symbol(raw: str, allowed: Collection[str]) -> str | None:

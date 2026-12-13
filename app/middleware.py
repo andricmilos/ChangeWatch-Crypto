@@ -17,7 +17,7 @@ QUIET_PREFIXES = ("/static/",)
 # (/api/markets/{symbol}/candles) are history and /static files never change, so neither matches.
 LIVE_DATA_PATH = re.compile(
     r"^/health$|^/ready$|^/api/status$|^/api/convert$|^/api/markets(/[^/]+(/orderbook)?)?$"
-    r"|^/api/pairs/[^/]+/summary$"
+    r"|^/api/pairs/[^/]+/summary$|^/api/paper(/.*)?$"
 )
 
 

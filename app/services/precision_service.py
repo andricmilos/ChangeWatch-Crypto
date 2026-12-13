@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from collections.abc import Awaitable, Callable
+from decimal import Decimal
 
 from app.schemas.market import MarketMeta
 from app.services.exchange_client import ExchangeUnavailableError, SymbolPrecision
@@ -52,6 +53,15 @@ class PrecisionService:
                 logger.warning("Binance exchangeInfo has no entry for %s", ", ".join(missing))
             logger.info("Loaded pair precision for %d pairs", len(self._precision))
             return
+
+    def step_size(self, symbol: str) -> Decimal | None:
+        """LOT_SIZE stepSize of a pair; None until loaded or when Binance sends none."""
+        precision = self._precision.get(symbol)
+        return None if precision is None else precision.step_size
+
+    def price_decimals(self, symbol: str) -> int | None:
+        precision = self._precision.get(symbol)
+        return None if precision is None else precision.price_decimals
 
     def view(self) -> list[MarketMeta]:
         """Every supported pair in configured order; decimals stay null until loaded."""

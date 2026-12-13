@@ -1,5 +1,6 @@
 import json
 import logging
+from decimal import Decimal
 
 import httpx
 import pytest
@@ -13,6 +14,7 @@ from app.services.exchange_client import (
     ExchangeUnavailableError,
     SymbolPrecision,
     parse_exchange_info,
+    positive_step,
     step_decimals,
 )
 from app.services.precision_service import PrecisionService
@@ -96,6 +98,19 @@ def test_step_decimals_is_none_for_unusable_steps(step):
     assert step_decimals(step) is None
 
 
+@pytest.mark.parametrize(
+    ("step", "expected"),
+    [("0.00001000", "0.00001"), ("0.10000000", "0.1"), ("1.00000000", "1"), ("10.00000000", "10")],
+)
+def test_positive_step_keeps_the_step_itself(step, expected):
+    assert str(positive_step(step)) == expected
+
+
+@pytest.mark.parametrize("step", ["0.00000000", "-0.01", "abc", "NaN", "", None, 0.01])
+def test_positive_step_is_none_for_unusable_steps(step):
+    assert positive_step(step) is None
+
+
 def test_missing_filter_gives_null():
     data = {
         "symbols": [
@@ -106,7 +121,9 @@ def test_missing_filter_gives_null():
 
     assert parse_exchange_info(data, set(SYMBOLS)) == {
         "BTCEUR": SymbolPrecision(price_decimals=2, quantity_decimals=None),
-        "ADAEUR": SymbolPrecision(price_decimals=None, quantity_decimals=1),
+        "ADAEUR": SymbolPrecision(
+            price_decimals=None, quantity_decimals=1, step_size=Decimal("0.1")
+        ),
     }
 
 
@@ -128,8 +145,10 @@ async def test_client_requests_all_symbols_at_once():
     precision = await client.get_exchange_info(SYMBOLS)
 
     assert precision == {
-        "BTCEUR": SymbolPrecision(price_decimals=2, quantity_decimals=5),
-        "ADAEUR": SymbolPrecision(price_decimals=4, quantity_decimals=1),
+        "BTCEUR": SymbolPrecision(
+            price_decimals=2, quantity_decimals=5, step_size=Decimal("0.00001")
+        ),
+        "ADAEUR": SymbolPrecision(price_decimals=4, quantity_decimals=1, step_size=Decimal("0.1")),
     }
     [request] = fake.requests
     assert request.url.path == "/api/v3/exchangeInfo"

@@ -575,6 +575,8 @@ class SymbolPrecision:
 
     price_decimals: int | None
     quantity_decimals: int | None
+    # LOT_SIZE stepSize itself: quantities are multiples of it (paper trading, SPEC 17.4).
+    step_size: Decimal | None = None
 
 
 def step_decimals(step: Any) -> int | None:
@@ -587,6 +589,17 @@ def step_decimals(step: Any) -> int | None:
     if not isinstance(exponent, int):
         return None
     return max(0, -exponent)
+
+
+def positive_step(step: Any) -> Decimal | None:
+    """A tick or step size as Decimal; None when missing, unusable or 0 (rule switched off)."""
+    value = _to_decimal(step)
+    if value is None or value <= 0:
+        return None
+    step = value.normalize()
+    # normalize() turns "10.00000000" into 1E+1; quantities built from it would print that way.
+    exponent = step.as_tuple().exponent
+    return step.quantize(Decimal(1)) if isinstance(exponent, int) and exponent > 0 else step
 
 
 def _filter_value(filters: Any, filter_type: str, key: str) -> Any:
@@ -607,9 +620,11 @@ def parse_exchange_info(data: Any, allowed: set[str]) -> dict[str, SymbolPrecisi
         if not isinstance(entry, dict) or entry.get("symbol") not in allowed:
             continue
         filters = entry.get("filters")
+        step_size = _filter_value(filters, "LOT_SIZE", "stepSize")
         precision[entry["symbol"]] = SymbolPrecision(
             price_decimals=step_decimals(_filter_value(filters, "PRICE_FILTER", "tickSize")),
-            quantity_decimals=step_decimals(_filter_value(filters, "LOT_SIZE", "stepSize")),
+            quantity_decimals=step_decimals(step_size),
+            step_size=positive_step(step_size),
         )
     return precision
 

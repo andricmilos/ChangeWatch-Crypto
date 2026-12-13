@@ -1,0 +1,76 @@
+"""Virtual trading with made-up EUR (SPEC 17.11); nothing here ever reaches the exchange."""
+
+from datetime import UTC, datetime
+from decimal import Decimal
+
+from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
+from sqlalchemy.orm import Mapped, mapped_column
+
+from app.database import Base, DecimalString
+
+# There is one shared account; every table still has account_id, so more accounts later
+# need no data migration.
+ACCOUNT_ID = 1
+
+
+def utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+class VirtualAccount(Base):
+    __tablename__ = "paper_accounts"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    starting_balance: Mapped[Decimal] = mapped_column(DecimalString)
+    cash_balance: Mapped[Decimal] = mapped_column(DecimalString)
+    # Held for open buy limit orders; available cash is cash_balance - reserved_cash.
+    reserved_cash: Mapped[Decimal] = mapped_column(DecimalString, default=Decimal("0"))
+    reset_count: Mapped[int] = mapped_column(Integer, default=0)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    reset_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class Position(Base):
+    __tablename__ = "paper_positions"
+    __table_args__ = (UniqueConstraint("account_id", "symbol"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("paper_accounts.id"))
+    symbol: Mapped[str] = mapped_column(String(20))
+    quantity: Mapped[Decimal] = mapped_column(DecimalString)
+    # Held for open sell limit orders; available quantity is quantity - reserved_quantity.
+    reserved_quantity: Mapped[Decimal] = mapped_column(DecimalString, default=Decimal("0"))
+    # Total EUR paid for the quantity, buy fees included; the average price is derived from it.
+    cost_basis: Mapped[Decimal] = mapped_column(DecimalString)
+    opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), default=utc_now, onupdate=utc_now
+    )
+
+
+class Trade(Base):
+    __tablename__ = "paper_trades"
+    # The history is read newest first, per account.
+    __table_args__ = (Index("ix_paper_trades_account_executed", "account_id", "executed_at"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("paper_accounts.id"))
+    symbol: Mapped[str] = mapped_column(String(20))
+    side: Mapped[str] = mapped_column(String(4))  # "buy" or "sell"
+    order_type: Mapped[str] = mapped_column(String(6))  # "market" or "limit"
+    # Set by limit order fills (SPEC 17.9); the limit order table comes with that feature.
+    limit_order_id: Mapped[int | None] = mapped_column(Integer, default=None)
+    quantity: Mapped[Decimal] = mapped_column(DecimalString)
+    price: Mapped[Decimal] = mapped_column(DecimalString)
+    price_source: Mapped[str] = mapped_column(String(5))  # "ask", "bid", "last" or "limit"
+    notional: Mapped[Decimal] = mapped_column(DecimalString)
+    fee: Mapped[Decimal] = mapped_column(DecimalString)
+    # Negative for a buy, positive for a sell.
+    cash_change: Mapped[Decimal] = mapped_column(DecimalString)
+    # Only for a sell: proceeds minus the cost basis of the sold quantity.
+    realized_pnl: Mapped[Decimal | None] = mapped_column(DecimalString, default=None)
+    cash_after: Mapped[Decimal] = mapped_column(DecimalString)
+    executed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)

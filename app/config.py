@@ -3,7 +3,7 @@ from decimal import Decimal
 from functools import lru_cache
 from typing import Any
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -42,6 +42,13 @@ class Settings(BaseSettings):
     # so it rarely fills; "keep_all" must absorb a burst while the database is slow.
     event_queue_size_latest: int = 100
     event_queue_size_keep_all: int = 1000
+    # Virtual trading with made-up EUR (SPEC 17); nothing is ever sent to the exchange.
+    # False makes every paper change a 403 while the read routes keep working.
+    paper_trading_enabled: bool = True
+    paper_starting_balance: Decimal = Decimal("10000")
+    # Approximate fee in percent; the real Binance fee depends on account tier and BNB discount.
+    paper_fee_percent: Decimal = Decimal("0.1")
+    paper_min_order_eur: Decimal = Decimal("10")
 
     @field_validator("supported_symbols")
     @classmethod
@@ -97,6 +104,47 @@ class Settings(BaseSettings):
         if size <= 0:
             raise ValueError("event queue sizes must be greater than 0")
         return size
+
+    @field_validator("paper_starting_balance")
+    @classmethod
+    def check_paper_starting_balance(cls, value: Decimal) -> Decimal:
+        _check_decimal_places(value, 2, "paper_starting_balance")
+        if not Decimal("0") < value <= MAX_PAPER_STARTING_BALANCE:
+            raise ValueError("paper_starting_balance must be greater than 0 and at most 1000000000")
+        return value
+
+    @field_validator("paper_fee_percent")
+    @classmethod
+    def check_paper_fee_percent(cls, value: Decimal) -> Decimal:
+        _check_decimal_places(value, 4, "paper_fee_percent")
+        if not Decimal("0") <= value <= MAX_PAPER_FEE_PERCENT:
+            raise ValueError("paper_fee_percent must be between 0 and 5")
+        return value
+
+    @field_validator("paper_min_order_eur")
+    @classmethod
+    def check_paper_min_order_eur(cls, value: Decimal) -> Decimal:
+        _check_decimal_places(value, 2, "paper_min_order_eur")
+        if value <= 0:
+            raise ValueError("paper_min_order_eur must be greater than 0")
+        return value
+
+    @model_validator(mode="after")
+    def check_paper_min_below_starting_balance(self) -> "Settings":
+        if self.paper_min_order_eur >= self.paper_starting_balance:
+            raise ValueError("paper_min_order_eur must be less than paper_starting_balance")
+        return self
+
+
+MAX_PAPER_STARTING_BALANCE = Decimal("1000000000")
+MAX_PAPER_FEE_PERCENT = Decimal("5")
+
+
+def _check_decimal_places(value: Decimal, places: int, name: str) -> None:
+    # Also rejects NaN and Infinity, whose exponent is not an int.
+    exponent = value.as_tuple().exponent
+    if not isinstance(exponent, int) or -exponent > places:
+        raise ValueError(f"{name} must be a finite number with at most {places} decimals")
 
 
 SECRET_FIELD_PATTERN = re.compile(r"secret|token|password|key", re.IGNORECASE)

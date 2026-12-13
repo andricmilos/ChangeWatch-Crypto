@@ -57,3 +57,43 @@ def test_event_queue_sizes_default_and_come_from_env(monkeypatch):
 def test_event_queue_size_must_be_positive(field, size):
     with pytest.raises(ValidationError, match="event queue sizes must be greater than 0"):
         Settings(_env_file=None, **{field: size})
+
+
+def test_paper_trading_defaults_and_env(monkeypatch):
+    defaults = Settings(_env_file=None)
+    assert defaults.paper_trading_enabled is True
+    assert defaults.paper_starting_balance == Decimal("10000")
+    assert defaults.paper_fee_percent == Decimal("0.1")
+    assert defaults.paper_min_order_eur == Decimal("10")
+
+    monkeypatch.setenv("PAPER_TRADING_ENABLED", "false")
+    monkeypatch.setenv("PAPER_FEE_PERCENT", "0.075")
+    settings = Settings(_env_file=None)
+    assert settings.paper_trading_enabled is False
+    # Read from the text, never through a float.
+    assert str(settings.paper_fee_percent) == "0.075"
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"paper_starting_balance": "0"},
+        {"paper_starting_balance": "1000000000.01"},
+        {"paper_starting_balance": "100.001"},
+        {"paper_fee_percent": "-0.1"},
+        {"paper_fee_percent": "5.0001"},
+        {"paper_fee_percent": "0.12345"},
+        {"paper_fee_percent": "NaN"},
+        {"paper_min_order_eur": "0"},
+        {"paper_min_order_eur": "1.234"},
+        {"paper_min_order_eur": "10000"},
+    ],
+)
+def test_invalid_paper_settings_prevent_startup(values):
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, **values)
+
+
+def test_paper_fee_limits_are_inclusive():
+    assert Settings(_env_file=None, paper_fee_percent="0").paper_fee_percent == 0
+    assert Settings(_env_file=None, paper_fee_percent="5").paper_fee_percent == 5

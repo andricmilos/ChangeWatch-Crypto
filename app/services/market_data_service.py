@@ -184,6 +184,10 @@ class MarketDataService:
             }
         )
 
+    def ticker(self, symbol: str) -> MarketTicker | None:
+        """Latest ticker of a pair; None until the first one arrives."""
+        return self._tickers.get(symbol)
+
     def freshness(self, symbol: str, now: datetime | None = None) -> Freshness:
         if symbol not in self._tickers:
             return "no_data"
