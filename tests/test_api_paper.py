@@ -263,3 +263,41 @@ def test_market_order_errors_match_documentation(client):
                 (503, stale),
             ],
         )
+
+
+def test_account_includes_valued_positions(client):
+    order(client)
+
+    body = client.get("/api/paper/account").json()
+
+    assert body["complete"] is True
+    [position] = body["positions"]
+    assert (position["symbol"], position["market_value"], position["freshness"]) == (
+        "BTCEUR",
+        "997.00",
+        "live",
+    )
+
+
+def test_equity_history(client):
+    order(client)
+    [point] = client.get("/api/paper/equity").json()["items"]
+    assert (point["equity_eur"], point["cash_eur"]) == ("9997.00", "9000.00")
+
+    params = {"from_ms": point["time_ms"] + 1}
+    body = client.get("/api/paper/equity", params=params).json()
+
+    assert body == {"virtual": True, "items": []}
+
+
+@pytest.mark.parametrize("params", [{"from_ms": 2, "to_ms": 1}, {"from_ms": -1}, {"to_ms": "soon"}])
+def test_equity_bad_period_is_422(client, params):
+    assert client.get("/api/paper/equity", params=params).status_code == 422
+
+
+def test_reset_deletes_equity_history(client):
+    order(client)
+
+    client.post("/api/paper/reset", json={"confirm": True})
+
+    assert client.get("/api/paper/equity").json()["items"] == []

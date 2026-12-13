@@ -3,7 +3,7 @@
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from sqlalchemy import DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
+from sqlalchemy import BigInteger, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base, DecimalString
@@ -74,3 +74,18 @@ class Trade(Base):
     realized_pnl: Mapped[Decimal | None] = mapped_column(DecimalString, default=None)
     cash_after: Mapped[Decimal] = mapped_column(DecimalString)
     executed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
+
+
+class EquitySnapshot(Base):
+    """The account's value at one moment, for the equity chart (SPEC 17.8)."""
+
+    __tablename__ = "paper_equity_snapshots"
+    # The chart reads a time range per account, oldest first.
+    __table_args__ = (Index("ix_paper_equity_snapshots_account_time", "account_id", "time_ms"),)
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    account_id: Mapped[int] = mapped_column(ForeignKey("paper_accounts.id"))
+    # UTC milliseconds, like the chart's time axis.
+    time_ms: Mapped[int] = mapped_column(BigInteger)
+    equity_eur: Mapped[Decimal] = mapped_column(DecimalString)
+    cash_eur: Mapped[Decimal] = mapped_column(DecimalString)

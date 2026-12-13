@@ -6,7 +6,9 @@ change is a row in SQLite.
 
 import asyncio
 import logging
-from collections.abc import Iterable
+import time
+from collections.abc import Awaitable, Callable, Iterable
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -16,7 +18,7 @@ from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.config import Settings
-from app.models.paper import ACCOUNT_ID, Position, Trade, VirtualAccount
+from app.models.paper import ACCOUNT_ID, EquitySnapshot, Position, Trade, VirtualAccount
 from app.schemas.convert import PriceType
 from app.schemas.paper import (
     AccountView,
@@ -29,7 +31,7 @@ from app.schemas.paper import (
 )
 from app.services import paper_math
 from app.services.converter import pick_price
-from app.services.market_data_service import MarketDataService
+from app.services.market_data_service import MarketDataService, MarketEvent
 from app.services.paper_math import BuyFill, OrderRejected, SellFill
 from app.services.precision_service import PrecisionService
 from app.websocket.manager import ConnectionManager
@@ -38,6 +40,14 @@ logger = logging.getLogger(__name__)
 
 TRADING_DISABLED = "Virtuelno trgovanje je isključeno na ovom serveru"
 ZERO_EUR = Decimal("0.00")
+SNAPSHOT_INTERVAL_SECONDS = 5 * 60
+SNAPSHOT_RETENTION_MS = 90 * 24 * 60 * 60 * 1000
+# Price ticks refresh the browsers' valuation at most this often.
+VALUATION_INTERVAL_SECONDS = 1.0
+
+
+def now_ms() -> int:
+    return time.time_ns() // 1_000_000
 
 
 @dataclass(frozen=True)
@@ -79,15 +89,26 @@ class PaperTradingService:
         settings: Settings,
         precision_service: PrecisionService | None = None,
         manager: ConnectionManager | None = None,
+        *,
+        clock: Callable[[], int] = now_ms,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ) -> None:
         self.session_factory = session_factory
         self.market_service = market_service
         self.settings = settings
         self.precision_service = precision_service
         self.manager = manager
+        # Injectable so tests control time: clock gives UTC milliseconds, sleep paces the
+        # background loops.
+        self.clock = clock
+        self.sleep = sleep
         # Every change goes through this lock, so a balance check, the price read and the
         # write can never interleave with another order (one process, SPEC 16.4).
         self._lock = asyncio.Lock()
+        # Pairs with a position, so a price tick of any other pair costs nothing.
+        self._held: set[str] = set()
+        self._valuation_due = asyncio.Event()
+        self._tasks: list[asyncio.Task[None]] = []
 
     @property
     def fee_rate(self) -> Decimal:
@@ -105,6 +126,77 @@ class PaperTradingService:
         """Creates the shared account at startup if it does not exist yet."""
         async with self.session_factory() as session, session.begin():
             await self._load_account(session)
+            self._held = {p.symbol for p in await self._load_positions(session)}
+
+    # ---------- Background tasks ----------
+
+    def start(self) -> None:
+        """Starts the snapshot and live valuation loops; nothing runs while trading is off."""
+        if not self.settings.paper_trading_enabled or self._tasks:
+            return
+        self._tasks = [
+            asyncio.create_task(self.run_snapshots(), name="paper_snapshots"),
+            asyncio.create_task(self.run_valuation_updates(), name="paper_valuation"),
+        ]
+
+    async def stop(self) -> None:
+        tasks, self._tasks = self._tasks, []
+        for task in tasks:
+            task.cancel()
+        for task in tasks:
+            with suppress(asyncio.CancelledError):
+                await task
+
+    async def handle_event(self, event: MarketEvent) -> None:
+        """MarketDataService subscriber: a new price of a held pair makes a valuation due."""
+        if event["type"] == "ticker" and event["data"].symbol in self._held:
+            self._valuation_due.set()
+
+    async def run_valuation_updates(
+        self, interval_seconds: float = VALUATION_INTERVAL_SECONDS
+    ) -> None:
+        """Background task: sends the revalued account after price changes, at most once per
+        `interval_seconds`; ticks arriving in between are folded into the next update."""
+        while True:
+            await self._valuation_due.wait()
+            self._valuation_due.clear()
+            if not self._held:
+                continue
+            try:
+                await self._broadcast("paper_account_updated", await self.account())
+            # Logged and retried with the next tick; the app keeps running.
+            except Exception:
+                logger.exception("Failed to send the virtual account valuation")
+            await self.sleep(interval_seconds)
+
+    async def run_snapshots(self, interval_seconds: float = SNAPSHOT_INTERVAL_SECONDS) -> None:
+        """Background task: an equity snapshot and old-snapshot cleanup every interval."""
+        while True:
+            try:
+                await self.take_snapshot()
+                await self.delete_old_snapshots()
+            # Logged and retried on the next run; the app keeps running.
+            except Exception:
+                logger.exception("Failed to store the virtual account snapshot")
+            await self.sleep(interval_seconds)
+
+    async def take_snapshot(self) -> EquitySnapshot | None:
+        """Stores the current equity; None (nothing stored) while a held pair has no price."""
+        async with self.session_factory() as session, session.begin():
+            return await self._add_snapshot(session, await self._account_view(session))
+
+    async def delete_old_snapshots(self) -> int:
+        cutoff = self.clock() - SNAPSHOT_RETENTION_MS
+        async with self.session_factory() as session, session.begin():
+            result = await session.execute(
+                delete(EquitySnapshot).where(
+                    EquitySnapshot.account_id == ACCOUNT_ID, EquitySnapshot.time_ms < cutoff
+                )
+            )
+        deleted: int = getattr(result, "rowcount", 0) or 0
+        if deleted:
+            logger.info("Deleted %d virtual equity snapshot(s) older than 90 days", deleted)
+        return deleted
 
     # ---------- Orders ----------
 
@@ -154,12 +246,13 @@ class PaperTradingService:
                     position = await self._load_position(session, request.symbol)
                     quote = self._quote(request, account, position)
                     trade = await self._apply(session, quote, account, position)
-                result = MarketOrderResult(
-                    trade=TradeOut.model_validate(trade),
-                    account=await self._account_view(session),
-                )
+                    view = await self._account_view(session)
+                    # In the same transaction: the trade and its snapshot are stored together.
+                    await self._add_snapshot(session, view)
+                result = MarketOrderResult(trade=TradeOut.model_validate(trade), account=view)
+            self._held = {p.symbol for p in view.positions}
             await self._broadcast("paper_trade", result.trade)
-            await self._broadcast("paper_account", result.account)
+            await self._broadcast("paper_account_updated", result.account)
         logger.info(
             "Virtual %s %s %s at %s (%s)",
             request.side,
@@ -179,6 +272,9 @@ class PaperTradingService:
                     account = await self._load_account(session)
                     await session.execute(delete(Trade).where(Trade.account_id == ACCOUNT_ID))
                     await session.execute(delete(Position).where(Position.account_id == ACCOUNT_ID))
+                    await session.execute(
+                        delete(EquitySnapshot).where(EquitySnapshot.account_id == ACCOUNT_ID)
+                    )
                     # The current setting, so a changed PAPER_STARTING_BALANCE applies here.
                     account.starting_balance = self._starting_balance()
                     account.cash_balance = self._starting_balance()
@@ -186,7 +282,9 @@ class PaperTradingService:
                     account.reset_at = datetime.now(UTC)
                     account.reset_count += 1
                 view = await self._account_view(session)
+            self._held = set()
             await self._broadcast("paper_reset", view)
+            await self._broadcast("paper_account_updated", view)
         logger.info("Virtual account reset to %s EUR", view.starting_balance)
         return view
 
@@ -199,6 +297,19 @@ class PaperTradingService:
     async def positions(self) -> list[PositionView]:
         async with self.session_factory() as session, session.begin():
             return [self._position_view(p) for p in await self._load_positions(session)]
+
+    async def equity_history(
+        self, from_ms: int | None = None, to_ms: int | None = None
+    ) -> list[EquitySnapshot]:
+        """Snapshots oldest first, both ends inclusive."""
+        query = select(EquitySnapshot).where(EquitySnapshot.account_id == ACCOUNT_ID)
+        if from_ms is not None:
+            query = query.where(EquitySnapshot.time_ms >= from_ms)
+        if to_ms is not None:
+            query = query.where(EquitySnapshot.time_ms <= to_ms)
+        query = query.order_by(EquitySnapshot.time_ms, EquitySnapshot.id)
+        async with self.session_factory() as session:
+            return list(await session.scalars(query))
 
     async def trades(
         self, symbol: str | None = None, limit: int = 50, before_id: int | None = None
@@ -398,7 +509,25 @@ class PaperTradingService:
             starting_balance=account.starting_balance,
             reset_at=account.reset_at,
             freshness=paper_math.worst_freshness(p.freshness for p in positions),
+            complete=all(p.market_value is not None for p in positions),
+            positions=positions,
         )
+
+    async def _add_snapshot(
+        self, session: AsyncSession, view: AccountView
+    ) -> EquitySnapshot | None:
+        # An incomplete equity would show up as a false drop in the chart, so it is skipped.
+        if view.equity is None:
+            return None
+        snapshot = EquitySnapshot(
+            account_id=ACCOUNT_ID,
+            time_ms=self.clock(),
+            equity_eur=view.equity,
+            cash_eur=view.cash_balance,
+        )
+        session.add(snapshot)
+        await session.flush()
+        return snapshot
 
     async def _broadcast(self, message_type: str, data: BaseModel) -> None:
         # Only after the commit, so a browser never sees a change that was rolled back.

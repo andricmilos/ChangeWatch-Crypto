@@ -5,9 +5,12 @@ from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.api.dependencies import get_paper_service, normalize_symbol
 from app.api.rate_limit import write_limiter
+from app.api.routes_alerts import MAX_TIME_MS
 from app.schemas.error import RATE_LIMITED, UNKNOWN_SYMBOL, error_response, validation_or_error
 from app.schemas.paper import (
     AccountView,
+    EquityList,
+    EquityPoint,
     MarketOrderIn,
     MarketOrderResult,
     OrderPreview,
@@ -46,6 +49,10 @@ ORDER_ERRORS: dict[int | str, dict[str, Any]] = {
     ),
 }
 VIRTUAL_NOTE = "VIRTUAL: made-up EUR, nothing is sent to the exchange."
+TimeMs = Annotated[
+    int | None,
+    Query(ge=0, le=MAX_TIME_MS, description="UTC milliseconds, inclusive."),
+]
 
 
 def require_trading_enabled(service: PaperService) -> None:
@@ -90,8 +97,10 @@ async def paper_config(service: PaperService) -> PaperConfig:
     response_model=AccountView,
     summary="The virtual account",
     description=(
-        "Cash, positions value, equity and profit/loss, valued at the current sell price. "
-        f"Values are null (never 0) while a held pair has no price. {VIRTUAL_NOTE}"
+        "Cash, every position and the totals, valued at the current sell price. A pair "
+        "without live data is valued at its last known price and marked stale; a pair "
+        "without any price has null values (never 0) and the totals are null with "
+        f"complete=false. {VIRTUAL_NOTE}"
     ),
 )
 async def get_account(service: PaperService) -> AccountView:
@@ -118,7 +127,8 @@ async def get_positions(service: PaperService) -> PositionList:
         'Buy with {"amount_eur"} (fee included) or {"quantity"} (fee on top) at the ask; '
         'sell {"quantity"} or {"all": true} at the bid (last when a pair has no bid/ask). '
         "Executed at once at the server's live price, never at a price sent by the browser. "
-        f"Every browser receives paper_trade and paper_account messages. {VIRTUAL_NOTE}"
+        "Every browser receives paper_trade and paper_account_updated messages. "
+        f"{VIRTUAL_NOTE}"
     ),
     responses=ORDER_ERRORS,
 )
@@ -168,6 +178,28 @@ async def get_trades(
     return TradeList(items=[TradeOut.model_validate(trade) for trade in trades])
 
 
+@router.get(
+    "/equity",
+    response_model=EquityList,
+    summary="Virtual account value over time",
+    description=(
+        "Equity snapshots for the chart, oldest first: one every 5 minutes and one after "
+        "every order, kept for 90 days and deleted by a reset. from_ms and to_ms limit the "
+        f"period. {VIRTUAL_NOTE}"
+    ),
+    responses={
+        422: validation_or_error("A time is not an integer in range, or from_ms > to_ms."),
+    },
+)
+async def get_equity(
+    service: PaperService, from_ms: TimeMs = None, to_ms: TimeMs = None
+) -> EquityList:
+    if from_ms is not None and to_ms is not None and from_ms > to_ms:
+        raise HTTPException(status_code=422, detail="from_ms mora biti manje ili jednako to_ms")
+    snapshots = await service.equity_history(from_ms, to_ms)
+    return EquityList(items=[EquityPoint.model_validate(s) for s in snapshots])
+
+
 @router.post(
     "/reset",
     response_model=AccountView,
@@ -175,8 +207,8 @@ async def get_trades(
     summary="Reset the virtual account",
     description=(
         'Needs {"confirm": true}. Sets the cash back to PAPER_STARTING_BALANCE and deletes '
-        "every position and trade. The account is shared by every visitor. Every browser "
-        f"receives a paper_reset message. {VIRTUAL_NOTE}"
+        "every position, trade and equity snapshot. The account is shared by every visitor. "
+        f"Every browser receives paper_reset and paper_account_updated messages. {VIRTUAL_NOTE}"
     ),
     responses={
         403: TRADING_FORBIDDEN,

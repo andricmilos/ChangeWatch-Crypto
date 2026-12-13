@@ -145,6 +145,38 @@ class OrderPreview(VirtualModel):
     cash_after: Decimal = Field(description="Cash balance afterwards.", examples=["9750.28"])
 
 
+class PositionView(VirtualModel):
+    symbol: str = Field(description="Pair in Binance format.", examples=["BTCEUR"])
+    quantity: Decimal = Field(description="Quantity held.", examples=["0.00345"])
+    reserved_quantity: Decimal = Field(
+        description="Quantity held for open sell limit orders.", examples=["0"]
+    )
+    avg_price: Decimal = Field(
+        description="cost_basis / quantity, buy fees included; 8 decimals.",
+        examples=["72382.60869565"],
+    )
+    cost_basis: Decimal = Field(description="EUR paid, buy fees included.", examples=["249.72"])
+    price: Decimal | None = Field(
+        description="Current sell price, the last known one when freshness is stale; null "
+        "when the pair has no price.",
+        examples=["72200.00"],
+    )
+    price_source: Literal["bid", "last"] | None = Field(
+        description="bid, or last when the pair has no bid.", examples=["bid"]
+    )
+    market_value: Decimal | None = Field(
+        description="quantity × price, in EUR.", examples=["249.09"]
+    )
+    unrealized_pnl: Decimal | None = Field(
+        description="market_value - cost_basis; the fee of a future sell is not subtracted.",
+        examples=["-0.63"],
+    )
+    unrealized_pnl_percent: Decimal | None = Field(
+        description="unrealized_pnl in percent of cost_basis.", examples=["-0.25"]
+    )
+    freshness: Freshness = Field(description=FRESHNESS_DESCRIPTION, examples=["live"])
+
+
 class AccountView(VirtualModel):
     cash_balance: Decimal = Field(description="Cash in EUR.", examples=["9750.28"])
     reserved_cash: Decimal = Field(
@@ -154,7 +186,8 @@ class AccountView(VirtualModel):
         description="cash_balance - reserved_cash.", examples=["9750.28"]
     )
     positions_value: Decimal | None = Field(
-        description="Positions at the sell price; null when a pair has no price.",
+        description="Positions at the sell price (the last known one when stale); null when "
+        "a pair has no price at all.",
         examples=["249.10"],
     )
     equity: Decimal | None = Field(
@@ -180,36 +213,11 @@ class AccountView(VirtualModel):
         + FRESHNESS_DESCRIPTION,
         examples=["live"],
     )
-
-
-class PositionView(VirtualModel):
-    symbol: str = Field(description="Pair in Binance format.", examples=["BTCEUR"])
-    quantity: Decimal = Field(description="Quantity held.", examples=["0.00345"])
-    reserved_quantity: Decimal = Field(
-        description="Quantity held for open sell limit orders.", examples=["0"]
+    complete: bool = Field(
+        description="False when a held pair has no price at all; the totals are then null.",
+        examples=[True],
     )
-    avg_price: Decimal = Field(
-        description="cost_basis / quantity, buy fees included; 8 decimals.",
-        examples=["72382.60869565"],
-    )
-    cost_basis: Decimal = Field(description="EUR paid, buy fees included.", examples=["249.72"])
-    price: Decimal | None = Field(
-        description="Current sell price; null when the pair has no price.", examples=["72200.00"]
-    )
-    price_source: Literal["bid", "last"] | None = Field(
-        description="bid, or last when the pair has no bid.", examples=["bid"]
-    )
-    market_value: Decimal | None = Field(
-        description="quantity × price, in EUR.", examples=["249.09"]
-    )
-    unrealized_pnl: Decimal | None = Field(
-        description="market_value - cost_basis; the fee of a future sell is not subtracted.",
-        examples=["-0.63"],
-    )
-    unrealized_pnl_percent: Decimal | None = Field(
-        description="unrealized_pnl in percent of cost_basis.", examples=["-0.25"]
-    )
-    freshness: Freshness = Field(description=FRESHNESS_DESCRIPTION, examples=["live"])
+    positions: list[PositionView] = Field(description="Every open position, valued.")
 
 
 class MarketOrderResult(VirtualModel):
@@ -223,3 +231,15 @@ class PositionList(VirtualModel):
 
 class TradeList(VirtualModel):
     items: list[TradeOut]
+
+
+class EquityPoint(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+    time_ms: int = Field(description="UTC milliseconds.", examples=[1765620900000])
+    equity_eur: Decimal = Field(description="Cash plus positions, in EUR.", examples=["9999.38"])
+    cash_eur: Decimal = Field(description="Cash balance in EUR.", examples=["9750.28"])
+
+
+class EquityList(VirtualModel):
+    items: list[EquityPoint]

@@ -5,13 +5,14 @@ from decimal import Decimal
 from typing import Any
 
 import pytest
+from sqlalchemy import delete as sql_delete
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
 from app.config import Settings
 from app.database import Base
-from app.models import Position, Trade, VirtualAccount
+from app.models import EquitySnapshot, Position, Trade, VirtualAccount
 from app.schemas.market import MarketTicker
 from app.services import paper_trading_service
 from app.services.exchange_client import SymbolPrecision, to_display_symbol
@@ -243,6 +244,7 @@ async def test_pair_without_any_price_gives_null_values_not_zero(
     assert (position.price, position.market_value, position.unrealized_pnl) == (None, None, None)
     assert (account.positions_value, account.equity, account.total_pnl) == (None, None, None)
     assert account.freshness == "no_data"
+    assert account.complete is False
 
 
 # ---------- Refused orders ----------
@@ -434,13 +436,13 @@ async def test_reset_restores_cash_and_deletes_positions_and_history(
     assert view.reset_at is not None
     account, positions, trades = await stored(session_factory)
     assert (account.reset_count, positions, trades) == (1, [], 0)
-    assert [m["type"] for m in manager.messages] == ["paper_reset"]
+    assert [m["type"] for m in manager.messages] == ["paper_reset", "paper_account_updated"]
 
 
 async def test_order_broadcasts_trade_then_account(paper, market, manager):
     await paper.buy("BTCEUR", amount_eur=D("1000"))
 
-    assert [m["type"] for m in manager.messages] == ["paper_trade", "paper_account"]
+    assert [m["type"] for m in manager.messages] == ["paper_trade", "paper_account_updated"]
     assert all(m["data"]["virtual"] is True for m in manager.messages)
     assert manager.messages[0]["data"]["quantity"] == "0.01998"
 
@@ -453,3 +455,306 @@ async def test_ensure_account_creates_it_once(session_factory, market_service, s
 
     async with session_factory() as session:
         assert await session.scalar(select(func.count()).select_from(VirtualAccount)) == 1
+
+
+# ---------- Valuation ----------
+
+
+async def test_valuation_with_several_positions(paper, market):
+    await paper.buy("BTCEUR", amount_eur=D("1000"))
+    await market.quote("ETHEUR", bid="2990", ask="3000")
+    await paper.buy("ETHEUR", amount_eur=D("500"))
+    await market.quote(bid="51000", ask="51100")
+    await market.quote("ETHEUR", bid="2900", ask="2910")
+
+    account = await paper.account()
+
+    btc, eth = account.positions
+    # 0.01998 × 51000 = 1018.98 against 1000.00 paid
+    assert (btc.price, btc.market_value) == (D("51000"), D("1018.98"))
+    assert (btc.unrealized_pnl, btc.unrealized_pnl_percent) == (D("18.98"), D("1.90"))
+    # ETHEUR has no step loaded: 500 / 3003 = 0.16650016 (8 decimals); × 2900 = 482.85
+    assert (eth.quantity, eth.market_value) == (D("0.16650016"), D("482.85"))
+    assert (eth.unrealized_pnl, eth.unrealized_pnl_percent) == (D("-17.15"), D("-3.43"))
+    assert account.cash_balance == D("8500.00")
+    assert (account.positions_value, account.equity) == (D("1501.83"), D("10001.83"))
+    assert (account.total_pnl, account.total_pnl_percent) == (D("1.83"), D("0.02"))
+    assert account.unrealized_pnl == D("1.83")
+    assert (account.freshness, account.complete) == ("live", True)
+
+
+async def test_stale_position_is_valued_at_the_last_known_price(paper, market):
+    await paper.buy("BTCEUR", amount_eur=D("1000"))
+    market.go_stale()
+
+    account = await paper.account()
+
+    [position] = account.positions
+    assert (position.freshness, position.price, position.market_value) == (
+        "stale",
+        D("49900"),
+        D("997.00"),
+    )
+    assert (account.equity, account.freshness, account.complete) == (
+        D("9997.00"),
+        "stale",
+        True,
+    )
+
+
+async def test_pair_without_price_makes_the_totals_incomplete(
+    paper, market, session_factory, settings
+):
+    await paper.buy("BTCEUR", amount_eur=D("1000"))
+    await market.quote("ETHEUR", bid="2990", ask="3000")
+    await paper.buy("ETHEUR", amount_eur=D("500"))
+    # After a restart only BTCEUR has sent a price so far.
+    fresh_market = MarketDataService(settings)
+    fresh_market.client.last_message_at = datetime.now(UTC)
+    await Market(fresh_market).quote(bid="49900", ask="50000")
+    restarted = PaperTradingService(session_factory, fresh_market, settings)
+
+    account = await restarted.account()
+
+    btc, eth = account.positions
+    assert btc.market_value == D("997.00")
+    assert (eth.market_value, eth.unrealized_pnl, eth.freshness) == (None, None, "no_data")
+    assert (account.positions_value, account.equity, account.total_pnl) == (None, None, None)
+    assert account.complete is False
+    await fresh_market.stop()
+
+
+# ---------- Live valuation ----------
+
+
+class Clock:
+    """Replaces the wall clock: UTC milliseconds that only move when a test says so."""
+
+    def __init__(self, ms: int = 1_765_620_000_000) -> None:
+        self.ms = ms
+
+    def __call__(self) -> int:
+        return self.ms
+
+
+class ManualSleep:
+    """Replaces asyncio.sleep in the background loops: each wait ends only on release()."""
+
+    def __init__(self) -> None:
+        self.calls: list[float] = []
+        self._released = asyncio.Semaphore(0)
+
+    async def __call__(self, seconds: float) -> None:
+        self.calls.append(seconds)
+        await self._released.acquire()
+
+    def release(self) -> None:
+        self._released.release()
+
+
+async def eventually(condition) -> None:
+    # Like wait_until in test_exchange_client, but with real pauses: the loops read the
+    # database through aiosqlite's thread, so yielding to the event loop is not enough.
+    for _ in range(400):
+        if condition():
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError("condition was never met")
+
+
+async def settle() -> None:
+    """Gives the background loops time to do anything they still would."""
+    await asyncio.sleep(0.05)
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+@pytest.fixture
+def sleeper() -> ManualSleep:
+    return ManualSleep()
+
+
+@pytest.fixture
+async def timed_paper(
+    session_factory, market_service, settings, precision, manager, clock, sleeper
+):
+    service = PaperTradingService(
+        session_factory, market_service, settings, precision, manager, clock=clock, sleep=sleeper
+    )
+    await service.ensure_account()
+    yield service
+    await service.stop()
+
+
+def ticker_event(market_service: MarketDataService, symbol: str = "BTCEUR") -> dict[str, Any]:
+    return {"type": "ticker", "data": market_service.ticker(symbol)}
+
+
+def valuations(manager: RecordingManager) -> list[dict[str, Any]]:
+    return [m for m in manager.messages if m["type"] == "paper_account_updated"]
+
+
+async def test_price_ticks_refresh_the_valuation_at_most_once_per_second(
+    timed_paper, market, market_service, manager, sleeper
+):
+    await timed_paper.buy("BTCEUR", amount_eur=D("1000"))
+    manager.messages.clear()
+    timed_paper._tasks = [asyncio.create_task(timed_paper.run_valuation_updates())]
+
+    await market.quote(bid="51000", ask="51100")
+    for _ in range(5):
+        await timed_paper.handle_event(ticker_event(market_service))
+    await eventually(lambda: sleeper.calls == [1.0])
+    # Every tick during the pause is folded into one update after it.
+    for _ in range(5):
+        await timed_paper.handle_event(ticker_event(market_service))
+    await settle()
+    assert len(valuations(manager)) == 1
+
+    sleeper.release()
+    await eventually(lambda: len(valuations(manager)) == 2)
+    await settle()
+
+    assert len(valuations(manager)) == 2
+    assert valuations(manager)[0]["data"]["equity"] == "10018.98"
+    assert valuations(manager)[0]["data"]["virtual"] is True
+
+
+async def test_ticks_without_a_held_pair_send_nothing(timed_paper, market, market_service, manager):
+    timed_paper._tasks = [asyncio.create_task(timed_paper.run_valuation_updates())]
+    await timed_paper.handle_event(ticker_event(market_service))
+    await timed_paper.buy("BTCEUR", amount_eur=D("1000"))
+    await market.quote("ETHEUR", bid="2990", ask="3000")
+    manager.messages.clear()
+
+    await timed_paper.handle_event(ticker_event(market_service, "ETHEUR"))
+    await settle()
+
+    assert manager.messages == []
+
+
+async def test_no_valuation_after_selling_everything(timed_paper, market, market_service, manager):
+    await timed_paper.buy("BTCEUR", amount_eur=D("1000"))
+    await timed_paper.sell("BTCEUR", all=True)
+    timed_paper._tasks = [asyncio.create_task(timed_paper.run_valuation_updates())]
+    manager.messages.clear()
+
+    await timed_paper.handle_event(ticker_event(market_service))
+    await settle()
+
+    assert manager.messages == []
+
+
+# ---------- Equity snapshots ----------
+
+
+async def snapshots(session_factory) -> list[tuple[int, Decimal, Decimal]]:
+    async with session_factory() as session:
+        rows = await session.scalars(select(EquitySnapshot).order_by(EquitySnapshot.time_ms))
+        return [(s.time_ms, s.equity_eur, s.cash_eur) for s in rows]
+
+
+async def test_snapshot_every_five_minutes(timed_paper, market, session_factory, clock, sleeper):
+    await timed_paper.buy("BTCEUR", amount_eur=D("1000"))
+    start = clock.ms
+    async with session_factory() as session:
+        await session.execute(sql_delete(EquitySnapshot))
+        await session.commit()
+    timed_paper.start()
+
+    await eventually(lambda: sleeper.calls.count(300) == 1)
+    clock.ms += 300_000
+    await market.quote(bid="51000", ask="51100")
+    sleeper.release()
+    await eventually(lambda: sleeper.calls.count(300) == 2)
+
+    assert await snapshots(session_factory) == [
+        (start, D("9997.00"), D("9000.00")),
+        (start + 300_000, D("10018.98"), D("9000.00")),
+    ]
+
+
+async def test_snapshot_right_after_an_order(timed_paper, market, session_factory, clock):
+    await timed_paper.buy("BTCEUR", amount_eur=D("1000"))
+    clock.ms += 1_000
+    await timed_paper.sell("BTCEUR", quantity=D("0.01"))
+
+    assert await snapshots(session_factory) == [
+        (clock.ms - 1_000, D("9997.00"), D("9000.00")),
+        # 0.01 × 49900 = 499.00 - 0.50 fee; 0.00998 left × 49900 = 498.00
+        (clock.ms, D("9996.50"), D("9498.50")),
+    ]
+
+
+async def test_no_snapshot_while_a_pair_has_no_price(paper, session_factory, settings):
+    # A position stored earlier, on a server that has no price for it yet.
+    async with session_factory() as session, session.begin():
+        session.add(
+            Position(account_id=1, symbol="BTCEUR", quantity=D("0.01"), cost_basis=D("500.00"))
+        )
+
+    assert await paper.take_snapshot() is None
+    assert await snapshots(session_factory) == []
+
+
+async def test_snapshots_older_than_90_days_are_deleted(timed_paper, session_factory, clock):
+    day = 24 * 60 * 60 * 1000
+    now = clock.ms
+    for age_days in (91, 90, 1):
+        clock.ms = now - age_days * day
+        await timed_paper.take_snapshot()
+    clock.ms = now
+
+    assert await timed_paper.delete_old_snapshots() == 1
+
+    assert [t for t, _, _ in await snapshots(session_factory)] == [now - 90 * day, now - day]
+
+
+async def test_reset_deletes_snapshots(timed_paper, market, session_factory):
+    await timed_paper.buy("BTCEUR", amount_eur=D("1000"))
+    await timed_paper.take_snapshot()
+
+    await timed_paper.reset()
+
+    assert await snapshots(session_factory) == []
+
+
+async def test_equity_history_in_a_period(timed_paper, session_factory, clock):
+    for _ in range(3):
+        await timed_paper.take_snapshot()
+        clock.ms += 1_000
+    first = clock.ms - 3_000
+
+    points = await timed_paper.equity_history(first + 1_000, first + 2_000)
+
+    assert [p.time_ms for p in points] == [first + 1_000, first + 2_000]
+    assert [p.time_ms for p in await timed_paper.equity_history()] == [
+        first,
+        first + 1_000,
+        first + 2_000,
+    ]
+
+
+# ---------- Background tasks ----------
+
+
+async def test_stop_cancels_the_background_tasks(timed_paper):
+    timed_paper.start()
+    tasks = list(timed_paper._tasks)
+    await settle()
+
+    await timed_paper.stop()
+
+    assert len(tasks) == 2
+    assert all(task.cancelled() for task in tasks)
+    assert timed_paper._tasks == []
+
+
+@pytest.mark.parametrize("settings", [Settings(_env_file=None, paper_trading_enabled=False)])
+async def test_nothing_runs_while_trading_is_switched_off(timed_paper):
+    timed_paper.start()
+
+    assert timed_paper._tasks == []

@@ -131,6 +131,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     await paper_service.ensure_account()
     app.state.paper_service = paper_service
+    # "latest": a valuation only needs to know that a held pair's price moved.
+    service.subscribe(paper_service.handle_event, name="paper_valuation", policy="latest")
+    paper_service.start()
     # In the background: startup must not wait for Binance, and the decimals are optional.
     precision_task = asyncio.create_task(precision_service.run())
     yield
@@ -139,6 +142,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+    await paper_service.stop()
     # Stops the stream, then lets the subscriber queues drain (at most 5 s) before the
     # REST client and database they may still use go away.
     await service.stop()
