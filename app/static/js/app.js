@@ -350,6 +350,7 @@ async function loadMarketMeta() {
   // drawn after this uses the new decimals anyway.
   for (const { market } of state.markets.values()) renderRow(market);
   renderWatchlist();
+  paperPanel.refresh();
 }
 
 // ---------- Alerts ----------
@@ -418,6 +419,11 @@ function handleMessage(message) {
       break;
     case "error":
       orderBookPanel.handleError(message.data.detail);
+      break;
+    case "paper_account_updated":
+    case "paper_trade":
+    case "paper_reset":
+      paperPanel.handleMessage(message);
       break;
     default:
       break;
@@ -698,6 +704,7 @@ loadSort();
 renderSortHeaders();
 pairMetaPanel.init({ rows, displaySymbol, onFilterChange: applyFilter });
 overviewSparklines.init(cards);
+paperPanel.init();
 loadWatchlist();
 loadMarketMeta();
 marketSocket.start({
@@ -705,6 +712,7 @@ marketSocket.start({
   onOpen(send) {
     orderBookPanel.connected(send);
     pairMetaPanel.connected();
+    paperPanel.connected();
   },
   onClose: () => orderBookPanel.disconnected(),
   onStatusChange() {

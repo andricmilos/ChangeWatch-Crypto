@@ -74,6 +74,24 @@ def test_dashboard_has_calculator_panel(client):
     assert '<script src="/static/js/converter.js"></script>' in html
 
 
+def test_dashboard_has_virtual_trading_panel(client):
+    html = client.get("/").text
+
+    assert 'id="paper-panel"' in html
+    assert "VIRTUELNO – bez pravog novca" in html
+    assert "Izmišljen novac – ništa se ne šalje berzi." in html
+    # Form, preview and reset start hidden until /api/paper/config says trading is enabled.
+    assert '<form id="paper-form" class="paper-form" novalidate hidden>' in html
+    assert '<div id="paper-preview" class="paper-preview" hidden>' in html
+    assert '<div id="paper-reset" class="paper-reset" hidden>' in html
+    assert "Potvrdi – virtuelno" in html
+    assert 'data-equity-period="all"' in html
+    for symbol in ["BTCEUR", "ADAEUR"]:
+        assert f'<option value="{symbol}">' in html
+    # Before app.js, which calls paperPanel.
+    assert html.index('src="/static/js/paper.js"') < html.index('src="/static/js/app.js"')
+
+
 @pytest.mark.parametrize(
     ("path", "content_type"),
     [
@@ -84,6 +102,7 @@ def test_dashboard_has_calculator_panel(client):
         ("/static/js/orderbook.js", "javascript"),
         ("/static/js/pair.js", "javascript"),
         ("/static/js/pairmeta.js", "javascript"),
+        ("/static/js/paper.js", "javascript"),
         ("/static/js/ws.js", "javascript"),
         ("/static/css/style.css", "text/css"),
     ],

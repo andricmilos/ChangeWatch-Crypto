@@ -107,6 +107,8 @@
 
     {% include "partials/orderbook_panel.html" %}
 
+    {% include "partials/paper_panel.html" %}
+
     <section class="panel panel-watchlist">
       <h2>Watchlist</h2>
       <p id="watchlist-error" class="watchlist-error" role="alert" hidden></p>
@@ -225,6 +227,7 @@
   <script src="https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js"></script>
   <script src="/static/js/pairmeta.js"></script>
   <script src="/static/js/sparkline.js"></script>
+  <script src="/static/js/paper.js"></script>
   <script src="/static/js/app.js"></script>
   <script src="/static/js/converter.js"></script>
   <!-- After converter.js: it reuses parseAmount() and formatAmount() from there. -->

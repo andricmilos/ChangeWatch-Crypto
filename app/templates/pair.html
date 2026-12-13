@@ -55,6 +55,8 @@
 
     {% include "partials/orderbook_panel.html" %}
 
+    {% with paper_pair = pair %}{% include "partials/paper_panel.html" %}{% endwith %}
+
     <section class="panel panel-alerts" aria-labelledby="pair-alerts-title">
       <h2 id="pair-alerts-title">Alerti za {{ pair.display_symbol }}</h2>
       <form class="alert-form" hx-post="/partials/alerts?pair={{ pair.symbol }}"
@@ -96,5 +98,6 @@
   {% include "partials/live_scripts.html" %}
   <script src="https://unpkg.com/htmx.org@2.0.4/dist/htmx.min.js"></script>
   <script src="/static/js/pairmeta.js"></script>
+  <script src="/static/js/paper.js"></script>
   <script src="/static/js/pair.js"></script>
 {% endblock %}

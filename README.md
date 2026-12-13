@@ -91,6 +91,43 @@ The page shows, all live over the same WebSocket as the dashboard:
 back to the dashboard. On a read-only server (`NOTES_WRITE_ENABLED=false`) the edit buttons
 for tags and notes are hidden, as on the dashboard.
 
+## Virtual trading
+
+![Virtual trading panel with an order preview, positions and trade history](docs/images/paper-trading.png)
+
+The "Virtuelno trgovanje" panel lets visitors practise trading with made-up euros at live
+Binance prices. It is marked "VIRTUELNO – bez pravog novca" at the top, and that label stays in
+view while the panel scrolls. Nothing is ever sent to the exchange: there are no API keys, no
+wallet and no real money. The account is shared by every visitor.
+
+- **Overview:** cash, value of the positions, total (equity) and the result since the start
+  in EUR and %, green or red.
+- **Order form:** pair, "Kupi"/"Prodaj", an amount in EUR (fee included) or a quantity for a
+  buy, a quantity or "Prodaj sve" for a sell. "Pregled" asks `POST /api/paper/preview` and shows
+  the price and its source (ask for a buy, bid for a sell), quantity, fee and total; only
+  "Potvrdi – virtuelno" places the order. The server executes it at its own live price at that
+  moment, so it can differ slightly from the preview. A preview is dropped when the form or the
+  shared account changes. Errors from the server ("Nedovoljno sredstava", stale price, too many
+  requests) appear under the form.
+- **Positions:** quantity, average price (buy fees included), current price, value and the
+  unrealized result in EUR and %; a position whose price is not live is greyed out.
+- **Trade history:** the last 50 trades with time, side, quantity, price, fee and the total
+  change of cash.
+- **Account value chart:** equity snapshots (every 5 minutes and after each order) for 24h, 7d
+  or everything.
+- **"Vrati na početak"** resets the account to `PAPER_STARTING_BALANCE` after a confirmation
+  that explains positions and history are deleted for everyone.
+
+Everything updates live over the WebSocket (`paper_account_updated`, `paper_trade`,
+`paper_reset`) and is loaded again after a reconnect. The pair page shows the position in that
+pair with "Kupi – virtuelno" and "Prodaj – virtuelno" buttons that open the same form for it.
+With `PAPER_TRADING_ENABLED=false` the form, the buttons and the reset are hidden and the
+panel says "Virtuelno trgovanje je isključeno"; positions and history stay readable.
+
+The fee is an approximation (`PAPER_FEE_PERCENT`, 0.1% by default), always charged in EUR. It
+is not Binance's real fee, which depends on the account tier and BNB discounts. There is no
+slippage: an order fills completely at the best bid or ask.
+
 ## Event processing architecture
 
 ```text
@@ -140,6 +177,8 @@ most once a minute per queue.
   anyone can create, rename or delete a tag, change which tags a pair has, or edit its note.
   At most 20 tags in total and 5 per pair; a pair note is at most 500 characters.
   `NOTES_WRITE_ENABLED=false` makes them read-only as well.
+- The virtual trading account is shared by every visitor too, and anyone can reset it.
+  `PAPER_TRADING_ENABLED=false` turns orders and resets off.
 
 ## Running locally
 

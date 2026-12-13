@@ -1,0 +1,829 @@
+"use strict";
+
+// Virtual trading panel (partials/paper_panel.html) on the dashboard and the pair page.
+// - made-up EUR only: every label, button and confirmation says VIRTUELNO;
+// - an order is never sent straight away: "Pregled" asks POST /api/paper/preview, and only
+//   "Potvrdi" sends the same body to POST /api/paper/orders/market. The server executes at
+//   its own live price, never at the one the preview showed;
+// - the account arrives whole in every paper_account_updated message; paper_trade adds a row
+//   to the history and paper_reset clears it. After a reconnect everything is loaded again,
+//   because messages sent while the socket was down are lost;
+// - amounts arrive as strings; Number() is used only to format them for display;
+// - with PAPER_TRADING_ENABLED=false the form and the reset are not shown.
+
+const paperPanel = (() => {
+  const TRADES_LIMIT = 50;
+  const EQUITY_RELOAD_MS = 60000;
+  // A trade arrives as paper_trade right after the order's own response; one reload covers both.
+  const EQUITY_RELOAD_DELAY_MS = 500;
+  const DAY_MS = 86400000;
+  const EQUITY_PERIOD_MS = { "24h": DAY_MS, "7d": 7 * DAY_MS, all: null };
+  const PRICE_SOURCE_LABELS = {
+    ask: "prodajna cena (ask)",
+    bid: "kupovna cena (bid)",
+    last: "poslednja cena",
+    limit: "limit cena",
+  };
+  const SIDE_LABELS = { buy: "Kupovina", sell: "Prodaja" };
+  const ACCOUNT_CHANGED_MESSAGE =
+    "Nalog je zajednički i upravo se promenio – napravi novi pregled pre potvrde.";
+  const STALE_PRICE_MESSAGE =
+    "Cena nije aktuelna – nalog nije izvršen. Pokušaj ponovo za nekoliko sekundi.";
+  // Pydantic's messages for the order body, matched by a part of the English text.
+  const VALIDATION_MESSAGES = [
+    ["decimal places", "Previše decimala: iznos u EUR najviše 2, količina najviše 8."],
+    ["greater than 0", "Iznos mora biti veći od 0."],
+    ["less than or equal", "Iznos može biti najviše 1.000.000.000."],
+    ["valid decimal", "Unesi broj, npr. 250 ili 0,5."],
+    ["Unsupported symbol", "Par nije podržan."],
+  ];
+  const tradeTimeFormat = new Intl.DateTimeFormat(LOCALE, {
+    dateStyle: "short",
+    timeStyle: "medium",
+  });
+
+  const panel = document.getElementById("paper-panel");
+  const byId = (id) => document.getElementById(id);
+  const elements = panel && {
+    loading: byId("paper-loading"),
+    loadError: byId("paper-load-error"),
+    disabled: byId("paper-disabled"),
+    overview: byId("paper-overview"),
+    overviewNote: byId("paper-overview-note"),
+    pairPosition: byId("paper-pair-position"),
+    pairActions: byId("paper-pair-actions"),
+    form: byId("paper-form"),
+    symbol: panel.querySelector('#paper-form [name="symbol"]'),
+    sideButtons: [...panel.querySelectorAll("[data-side]")],
+    modeGroup: panel.querySelector(".paper-mode"),
+    modeButtons: [...panel.querySelectorAll("[data-mode]")],
+    amount: byId("paper-amount"),
+    amountLabel: byId("paper-amount-label"),
+    available: byId("paper-available"),
+    submit: panel.querySelector('#paper-form [type="submit"]'),
+    sellAll: byId("paper-sell-all"),
+    preview: byId("paper-preview"),
+    confirm: byId("paper-confirm"),
+    cancel: byId("paper-cancel"),
+    formError: byId("paper-form-error"),
+    formSuccess: byId("paper-form-success"),
+    equityChart: byId("paper-equity-chart"),
+    equityMessage: byId("paper-equity-message"),
+    equityButtons: [...panel.querySelectorAll("[data-equity-period]")],
+    positions: byId("paper-positions"),
+    positionsBody: byId("paper-positions-body"),
+    positionsEmpty: byId("paper-positions-empty"),
+    trades: byId("paper-trades"),
+    tradesBody: byId("paper-trades-body"),
+    tradesEmpty: byId("paper-trades-empty"),
+    reset: byId("paper-reset"),
+    resetOpen: byId("paper-reset-open"),
+    resetConfirm: byId("paper-reset-confirm"),
+    resetQuestion: byId("paper-reset-question"),
+    resetYes: byId("paper-reset-yes"),
+    resetNo: byId("paper-reset-no"),
+    resetError: byId("paper-reset-error"),
+  };
+  // The pair page shows one pair; the dashboard the whole account.
+  const fixedSymbol = panel?.dataset.symbol ?? null;
+
+  const state = {
+    config: null,
+    account: null,
+    // Newest first, at most TRADES_LIMIT, unique by id.
+    trades: [],
+    side: "buy",
+    mode: "eur",
+    // The body the shown preview was made for; "Potvrdi" sends exactly this.
+    pendingOrder: null,
+    // Bumped on every change of the form, so a late preview answer is dropped.
+    formVersion: 0,
+    busy: false,
+    // Bumped by every account message, so an older GET answer never overwrites it.
+    accountVersion: 0,
+    // Bumped by every trades load and by a reset, so an older answer is dropped.
+    tradesLoadId: 0,
+    equityPeriod: "24h",
+    equityRequestId: 0,
+    equityReloadTimer: null,
+    chart: null,
+    series: null,
+    connectedBefore: false,
+  };
+
+  // ---------- Formatting ----------
+
+  function formatEur(value, signed = false) {
+    const formatted = formatNumber(value, 2, signed, 2);
+    return formatted === MISSING ? MISSING : `${formatted} €`;
+  }
+
+  // The step size decides the decimals; until it is known, up to 8 without trailing zeros.
+  function formatPaperQuantity(value, symbol) {
+    const decimals = quantityDecimals(symbol) ?? 8;
+    return formatNumber(value, decimals, false, 0);
+  }
+
+  function displayName(symbol) {
+    if (symbol === fixedSymbol) return panel.dataset.display;
+    const option = [...(elements.symbol.options ?? [])].find((item) => item.value === symbol);
+    if (option) return option.textContent;
+    return symbol.endsWith("EUR") ? `${symbol.slice(0, -3)}/EUR` : symbol;
+  }
+
+  function baseAsset(symbol) {
+    return displayName(symbol).split("/")[0];
+  }
+
+  function quantityText(value, symbol) {
+    const formatted = formatPaperQuantity(value, symbol);
+    return formatted === MISSING ? MISSING : `${formatted} ${baseAsset(symbol)}`;
+  }
+
+  // "-249.72" -> "249.72", exact on the string.
+  function absolute(value) {
+    return value.replace(/^-/, "");
+  }
+
+  // SQLite drops the time zone, so a time may come without an offset; it is always UTC.
+  function parseUtc(iso) {
+    return Date.parse(/(Z|[+-]\d\d:\d\d)$/i.test(iso) ? iso : `${iso}Z`);
+  }
+
+  function setSigned(container, field, text, value) {
+    setCell(container, field, text, value ?? "");
+  }
+
+  // ---------- Requests ----------
+
+  function jsonRequest(method, body) {
+    return { method, headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) };
+  }
+
+  async function errorMessage(response) {
+    if (response.status === 429) {
+      const seconds = response.headers.get("Retry-After");
+      return seconds
+        ? `Previše zahteva. Pokušaj ponovo za ${seconds} s.`
+        : "Previše zahteva. Pokušaj ponovo malo kasnije.";
+    }
+    if (response.status === 503) return STALE_PRICE_MESSAGE;
+    let detail = null;
+    try {
+      ({ detail } = await response.json());
+    } catch (error) {
+      console.warn(`Paper request failed with HTTP ${response.status} and no JSON body`, error);
+    }
+    if (response.status === 422 && Array.isArray(detail)) {
+      const messages = detail.map((item) => {
+        const match = VALIDATION_MESSAGES.find(([key]) => String(item.msg).includes(key));
+        return match ? match[1] : "Podaci naloga nisu ispravni.";
+      });
+      return [...new Set(messages)].join(" ");
+    }
+    // 400, 403 and the service's own 422 carry a detail written for the user.
+    if (typeof detail === "string") return detail;
+    return `Zahtev nije uspeo (HTTP ${response.status}).`;
+  }
+
+  // Resolves to { body } on success or { error } with a message for the user.
+  async function send(url, options) {
+    let response;
+    try {
+      response = await fetch(url, options);
+    } catch (error) {
+      console.warn(`Request to ${url} failed`, error);
+      return { error: "Server nije dostupan. Pokušaj ponovo." };
+    }
+    if (!response.ok) return { error: await errorMessage(response) };
+    try {
+      return { body: await response.json() };
+    } catch (error) {
+      console.warn(`Response of ${url} is not JSON`, error);
+      return { error: "Server je vratio neočekivan odgovor." };
+    }
+  }
+
+  function showMessage(element, message) {
+    element.textContent = message ?? "";
+    element.hidden = message === null;
+  }
+
+  // ---------- Account ----------
+
+  function enabled() {
+    return state.config?.enabled === true;
+  }
+
+  function positionOf(symbol) {
+    return state.account?.positions.find((position) => position.symbol === symbol) ?? null;
+  }
+
+  function applyAccount(account) {
+    state.accountVersion += 1;
+    state.account = account;
+    renderAccount();
+  }
+
+  function renderAccount() {
+    if (state.account === null) return;
+    elements.loading.hidden = true;
+    if (elements.overview) renderOverview();
+    if (elements.positions) renderPositions();
+    if (elements.pairPosition) renderPairPosition();
+    renderAvailable();
+  }
+
+  function renderOverview() {
+    const off = state.config !== null && !enabled();
+    elements.overview.hidden = off;
+    if (off) {
+      elements.overviewNote.hidden = true;
+      return;
+    }
+    const account = state.account;
+    const overview = elements.overview;
+    setCell(overview, "cash_balance", formatEur(account.cash_balance));
+    setCell(overview, "positions_value", formatEur(account.positions_value));
+    setCell(overview, "equity", formatEur(account.equity));
+    setSigned(overview, "total_pnl", formatEur(account.total_pnl, true), account.total_pnl);
+    setSigned(
+      overview,
+      "total_pnl_percent",
+      formatPercent(account.total_pnl_percent),
+      account.total_pnl_percent,
+    );
+    let note = null;
+    if (!account.complete) {
+      note = "Bar jedan par još nema cenu, pa ukupni iznosi nisu poznati.";
+    } else if (account.freshness === "stale") {
+      note = "Neke cene su zastarele – pozicije su vrednovane po poslednjoj poznatoj ceni.";
+    }
+    showMessage(elements.overviewNote, note);
+  }
+
+  function cell(text, className = "num") {
+    const td = document.createElement("td");
+    td.className = className;
+    td.textContent = text;
+    return td;
+  }
+
+  function signedCell(text, value) {
+    const td = cell(text);
+    const sign = direction(value ?? "");
+    if (sign) td.classList.add(sign);
+    return td;
+  }
+
+  function positionRow(position) {
+    const symbol = position.symbol;
+    const row = document.createElement("tr");
+    row.dataset.symbol = symbol;
+    // Valued at the last known price (stale) or not at all (no data): greyed out.
+    row.classList.toggle("is-stale", position.freshness !== "live");
+    if (position.freshness !== "live") {
+      row.title =
+        position.freshness === "stale"
+          ? "Cena nije aktuelna – vrednost po poslednjoj poznatoj ceni."
+          : "Par još nema cenu.";
+    }
+    const name = document.createElement("a");
+    name.className = "pair-name";
+    name.href = `/pair/${encodeURIComponent(symbol)}`;
+    name.textContent = displayName(symbol);
+    const nameCell = cell("", "pair");
+    nameCell.append(name);
+    row.append(
+      nameCell,
+      cell(quantityText(position.quantity, symbol)),
+      cell(formatPrice(position.avg_price, false, symbol)),
+      cell(formatPrice(position.price, false, symbol)),
+      cell(formatEur(position.market_value)),
+      signedCell(formatEur(position.unrealized_pnl, true), position.unrealized_pnl),
+      signedCell(formatPercent(position.unrealized_pnl_percent), position.unrealized_pnl_percent),
+    );
+    return row;
+  }
+
+  function renderPositions() {
+    const positions = state.account.positions;
+    elements.positions.hidden = positions.length === 0;
+    elements.positionsEmpty.hidden = positions.length > 0;
+    elements.positionsBody.replaceChildren(...positions.map(positionRow));
+  }
+
+  function renderPairPosition() {
+    const container = elements.pairPosition;
+    const position = positionOf(fixedSymbol);
+    container.hidden = false;
+    container.querySelector(".paper-position-empty").hidden = position !== null;
+    const list = container.querySelector(".paper-stats");
+    list.hidden = position === null;
+    if (position === null) return;
+    list.classList.toggle("is-stale", position.freshness !== "live");
+    setCell(list, "quantity", quantityText(position.quantity, fixedSymbol));
+    setCell(list, "avg_price", formatPrice(position.avg_price, false, fixedSymbol));
+    setCell(list, "price", formatPrice(position.price, false, fixedSymbol));
+    setCell(list, "market_value", formatEur(position.market_value));
+    setSigned(
+      list,
+      "unrealized_pnl",
+      formatEur(position.unrealized_pnl, true),
+      position.unrealized_pnl,
+    );
+    setSigned(
+      list,
+      "unrealized_pnl_percent",
+      formatPercent(position.unrealized_pnl_percent),
+      position.unrealized_pnl_percent,
+    );
+  }
+
+  async function loadAccount() {
+    const version = state.accountVersion;
+    const result = await send("/api/paper/account");
+    if (result.error) {
+      elements.loading.hidden = true;
+      showMessage(elements.loadError, `Virtuelni nalog nije učitan: ${result.error}`);
+      return;
+    }
+    showMessage(elements.loadError, null);
+    // A paper_account_updated that arrived meanwhile is newer than this answer.
+    if (version !== state.accountVersion) return;
+    applyAccount(result.body);
+  }
+
+  async function loadConfig() {
+    const result = await send("/api/paper/config");
+    if (result.error) {
+      // Without the config nothing can be traded safely; the account still shows.
+      console.warn("Could not load the virtual trading config", result.error);
+      return;
+    }
+    state.config = result.body;
+    renderEnabled();
+  }
+
+  function renderEnabled() {
+    const on = enabled();
+    elements.disabled.hidden = on;
+    if (elements.reset) elements.reset.hidden = !on;
+    if (elements.pairActions) {
+      elements.pairActions.hidden = !on;
+    } else {
+      // The dashboard's form is always open; the pair page opens it with "Kupi"/"Prodaj".
+      elements.form.hidden = !on;
+    }
+    if (!on) elements.form.hidden = true;
+    renderAccount();
+  }
+
+  // ---------- Order form ----------
+
+  function currentSymbol() {
+    return elements.symbol.value;
+  }
+
+  function invalidatePreview() {
+    state.formVersion += 1;
+    state.pendingOrder = null;
+    elements.preview.hidden = true;
+  }
+
+  function clearMessages() {
+    showMessage(elements.formError, null);
+    showMessage(elements.formSuccess, null);
+  }
+
+  function setPressed(buttons, key, value) {
+    for (const button of buttons) {
+      button.setAttribute("aria-pressed", String(button.dataset[key] === value));
+    }
+  }
+
+  function renderForm() {
+    setPressed(elements.sideButtons, "side", state.side);
+    setPressed(elements.modeButtons, "mode", state.mode);
+    const buying = state.side === "buy";
+    // A sell is always a quantity (or everything): the API takes no EUR amount for it.
+    elements.modeGroup.hidden = !buying;
+    elements.sellAll.hidden = buying;
+    const asset = baseAsset(currentSymbol());
+    const inEur = buying && state.mode === "eur";
+    elements.amountLabel.textContent = inEur ? "Iznos (EUR, sa naknadom)" : `Količina (${asset})`;
+    elements.amount.placeholder = inEur ? "npr. 250" : "npr. 0,01";
+    renderAvailable();
+  }
+
+  function renderAvailable() {
+    if (!elements.available || state.account === null) return;
+    if (state.side === "buy") {
+      elements.available.textContent = `Raspoloživo: ${formatEur(state.account.available_cash)}`;
+      return;
+    }
+    const symbol = currentSymbol();
+    const position = positionOf(symbol);
+    if (position === null) {
+      elements.available.textContent = `Nemaš ${baseAsset(symbol)} za prodaju.`;
+      return;
+    }
+    // Display only: the server decides what can be sold.
+    const available = String(Number(position.quantity) - Number(position.reserved_quantity));
+    elements.available.textContent = `Raspoloživo: ${quantityText(available, symbol)}`;
+  }
+
+  // Accepts "250", "0,5" and "0.5"; returns the value with a dot, as the API wants it.
+  function parseAmount(raw, maxDecimals) {
+    const text = raw.trim().replace(/\s/g, "");
+    if (text === "") return { error: "Unesi iznos." };
+    if (!/^\d+([.,]\d+)?$/.test(text)) return { error: "Unesi broj, npr. 250 ili 0,5." };
+    const value = text.replace(",", ".");
+    const [integer, fraction = ""] = value.split(".");
+    if (fraction.length > maxDecimals) return { error: `Najviše ${maxDecimals} decimala.` };
+    if (/^0*$/.test(integer) && /^0*$/.test(fraction)) {
+      return { error: "Iznos mora biti veći od 0." };
+    }
+    return { value };
+  }
+
+  function orderBody(sellAll) {
+    const symbol = currentSymbol();
+    if (sellAll) return { body: { symbol, side: "sell", all: true } };
+    const inEur = state.side === "buy" && state.mode === "eur";
+    const parsed = parseAmount(elements.amount.value, inEur ? 2 : 8);
+    if (parsed.error) return { error: parsed.error };
+    const field = inEur ? "amount_eur" : "quantity";
+    return { body: { symbol, side: state.side, [field]: parsed.value } };
+  }
+
+  function setBusy(busy) {
+    state.busy = busy;
+    for (const button of [elements.submit, elements.sellAll, elements.confirm]) {
+      button.disabled = busy;
+    }
+  }
+
+  async function requestPreview(sellAll) {
+    if (state.busy) return;
+    invalidatePreview();
+    clearMessages();
+    const { body, error } = orderBody(sellAll);
+    if (error) {
+      showMessage(elements.formError, error);
+      elements.amount.focus();
+      return;
+    }
+    const version = state.formVersion;
+    setBusy(true);
+    const result = await send("/api/paper/preview", jsonRequest("POST", body));
+    setBusy(false);
+    // The form changed while the preview was on its way: it no longer describes the order.
+    if (version !== state.formVersion) return;
+    if (result.error) {
+      showMessage(elements.formError, result.error);
+      return;
+    }
+    state.pendingOrder = body;
+    renderPreview(result.body);
+    elements.confirm.focus();
+  }
+
+  function renderPreview(preview) {
+    const box = elements.preview;
+    const symbol = preview.symbol;
+    const buying = preview.side === "buy";
+    setCell(box, "price", formatPrice(preview.price, false, symbol) + " €");
+    setCell(box, "price_source", `(${PRICE_SOURCE_LABELS[preview.price_source]})`);
+    setCell(box, "quantity", quantityText(preview.quantity, symbol));
+    setCell(box, "notional", formatEur(preview.notional));
+    setCell(box, "fee", formatEur(preview.fee));
+    // A buy pays value + fee; a sell receives value - fee. Both are the cash change.
+    setCell(box, "total_label", buying ? "Ukupno za plaćanje" : "Priliv (posle naknade)");
+    setCell(box, "total", formatEur(absolute(preview.cash_change)));
+    setCell(box, "cash_after", formatEur(preview.cash_after));
+    box.hidden = false;
+  }
+
+  function tradeSummary(trade) {
+    const verb = trade.side === "buy" ? "kupljeno" : "prodato";
+    const price = formatPrice(trade.price, false, trade.symbol);
+    return (
+      `VIRTUELNO: ${verb} ${quantityText(trade.quantity, trade.symbol)} po ${price} € ` +
+      `(naknada ${formatEur(trade.fee)}).`
+    );
+  }
+
+  async function confirmOrder() {
+    if (state.busy || state.pendingOrder === null) return;
+    const body = state.pendingOrder;
+    clearMessages();
+    setBusy(true);
+    const result = await send("/api/paper/orders/market", jsonRequest("POST", body));
+    setBusy(false);
+    invalidatePreview();
+    if (result.error) {
+      showMessage(elements.formError, result.error);
+      return;
+    }
+    elements.amount.value = "";
+    showMessage(elements.formSuccess, tradeSummary(result.body.trade));
+    applyAccount(result.body.account);
+    addTrade(result.body.trade);
+    scheduleEquityReload();
+  }
+
+  function selectSide(side) {
+    if (state.side === side) return;
+    state.side = side;
+    // An EUR amount must never be read as a quantity to sell.
+    elements.amount.value = "";
+    invalidatePreview();
+    clearMessages();
+    renderForm();
+  }
+
+  function openForm(side) {
+    elements.form.hidden = false;
+    state.side = null;
+    selectSide(side);
+    elements.amount.focus();
+  }
+
+  function setUpForm() {
+    for (const button of elements.sideButtons) {
+      button.addEventListener("click", () => selectSide(button.dataset.side));
+    }
+    for (const button of elements.modeButtons) {
+      button.addEventListener("click", () => {
+        if (state.mode === button.dataset.mode) return;
+        state.mode = button.dataset.mode;
+        elements.amount.value = "";
+        invalidatePreview();
+        clearMessages();
+        renderForm();
+      });
+    }
+    for (const button of panel.querySelectorAll("[data-open-side]")) {
+      button.addEventListener("click", () => openForm(button.dataset.openSide));
+    }
+    elements.symbol.addEventListener("change", () => {
+      invalidatePreview();
+      clearMessages();
+      renderForm();
+    });
+    elements.amount.addEventListener("input", invalidatePreview);
+    elements.form.addEventListener("submit", (event) => {
+      event.preventDefault();
+      requestPreview(false);
+    });
+    elements.sellAll.addEventListener("click", () => requestPreview(true));
+    elements.confirm.addEventListener("click", confirmOrder);
+    elements.cancel.addEventListener("click", () => {
+      invalidatePreview();
+      elements.amount.focus();
+    });
+    renderForm();
+  }
+
+  // ---------- Trade history ----------
+
+  function mergeTrades(trades) {
+    const byTradeId = new Map(state.trades.map((trade) => [trade.id, trade]));
+    for (const trade of trades) byTradeId.set(trade.id, trade);
+    state.trades = [...byTradeId.values()]
+      .sort((a, b) => b.id - a.id)
+      .slice(0, TRADES_LIMIT);
+    renderTrades();
+  }
+
+  function addTrade(trade) {
+    mergeTrades([trade]);
+  }
+
+  function tradeRow(trade) {
+    const symbol = trade.symbol;
+    const row = document.createElement("tr");
+    const ms = parseUtc(trade.executed_at);
+    const side = cell(SIDE_LABELS[trade.side], trade.side === "buy" ? "positive" : "negative");
+    row.append(
+      cell(Number.isNaN(ms) ? MISSING : tradeTimeFormat.format(ms), ""),
+      cell(displayName(symbol), "pair"),
+      side,
+      cell(quantityText(trade.quantity, symbol)),
+      cell(formatPrice(trade.price, false, symbol)),
+      cell(formatEur(trade.fee)),
+      signedCell(formatEur(trade.cash_change, true), trade.cash_change),
+    );
+    return row;
+  }
+
+  function renderTrades() {
+    if (!elements.trades) return;
+    elements.trades.hidden = state.trades.length === 0;
+    elements.tradesEmpty.hidden = state.trades.length > 0;
+    elements.tradesBody.replaceChildren(...state.trades.map(tradeRow));
+  }
+
+  async function loadTrades() {
+    if (!elements.trades) return;
+    const loadId = ++state.tradesLoadId;
+    const result = await send(`/api/paper/trades?limit=${TRADES_LIMIT}`);
+    // A reset or a newer load happened meanwhile.
+    if (loadId !== state.tradesLoadId) return;
+    if (result.error) {
+      console.warn("Could not load the virtual trade history", result.error);
+      return;
+    }
+    // Trades that arrived as paper_trade during the load are kept: merged by id.
+    mergeTrades(result.body.items);
+  }
+
+  // ---------- Equity chart ----------
+
+  function createEquityChart() {
+    if (!elements.equityChart || typeof LightweightCharts === "undefined") return;
+    const { createChart, LineSeries } = LightweightCharts;
+    state.chart = createChart(elements.equityChart, {
+      autoSize: true,
+      layout: { background: { type: "solid", color: "#0f1420" }, textColor: "#c9d1e0" },
+      grid: { vertLines: { color: "#1c2333" }, horzLines: { color: "#1c2333" } },
+      timeScale: { timeVisible: true, secondsVisible: false },
+      localization: { priceFormatter: (value) => formatNumber(value, 2, false, 2) },
+    });
+    state.series = state.chart.addSeries(LineSeries, {
+      color: "#58a6ff",
+      lineWidth: 2,
+      priceFormat: { type: "price", precision: 2, minMove: 0.01 },
+    });
+  }
+
+  // Chart times are whole seconds and must rise strictly; the newest point of a second wins.
+  function toChartPoints(items) {
+    const points = [];
+    for (const item of items) {
+      const time = Math.floor(item.time_ms / 1000);
+      const point = { time, value: Number(item.equity_eur) };
+      if (points.length > 0 && points[points.length - 1].time === time) {
+        points[points.length - 1] = point;
+      } else {
+        points.push(point);
+      }
+    }
+    return points;
+  }
+
+  async function loadEquity() {
+    if (state.series === null) return;
+    const requestId = ++state.equityRequestId;
+    const params = new URLSearchParams();
+    const span = EQUITY_PERIOD_MS[state.equityPeriod];
+    if (span !== null) params.set("from_ms", String(Date.now() - span));
+    const result = await send(`/api/paper/equity?${params}`);
+    if (requestId !== state.equityRequestId) return;
+    if (result.error) {
+      showMessage(elements.equityMessage, `Grafikon vrednosti nije učitan: ${result.error}`);
+      return;
+    }
+    const points = toChartPoints(result.body.items);
+    state.series.setData(points);
+    state.chart.timeScale().fitContent();
+    showMessage(
+      elements.equityMessage,
+      points.length === 0
+        ? "Još nema podataka za ovaj period. Vrednost se beleži na 5 minuta i posle svakog naloga."
+        : null,
+    );
+  }
+
+  function scheduleEquityReload() {
+    if (state.series === null) return;
+    clearTimeout(state.equityReloadTimer);
+    state.equityReloadTimer = setTimeout(loadEquity, EQUITY_RELOAD_DELAY_MS);
+  }
+
+  function setUpEquity() {
+    createEquityChart();
+    if (state.series === null) return;
+    for (const button of elements.equityButtons) {
+      button.addEventListener("click", () => {
+        state.equityPeriod = button.dataset.equityPeriod;
+        setPressed(elements.equityButtons, "equityPeriod", state.equityPeriod);
+        loadEquity();
+      });
+    }
+    // Snapshots are written every 5 minutes on the server; no message announces them.
+    setInterval(loadEquity, EQUITY_RELOAD_MS);
+  }
+
+  // ---------- Reset ----------
+
+  function openResetConfirm() {
+    const balance = formatEur(state.config?.starting_balance ?? null);
+    elements.resetQuestion.textContent =
+      `Vratiti VIRTUELNI nalog na ${balance}? Sve pozicije, istorija trgovanja i grafikon ` +
+      "vrednosti se brišu i ne mogu se vratiti. Nalog je zajednički, pa se menja za sve posetioce.";
+    showMessage(elements.resetError, null);
+    elements.resetConfirm.hidden = false;
+    elements.resetOpen.hidden = true;
+    elements.resetNo.focus();
+  }
+
+  function closeResetConfirm() {
+    elements.resetConfirm.hidden = true;
+    elements.resetOpen.hidden = false;
+    elements.resetOpen.focus();
+  }
+
+  async function resetAccount() {
+    elements.resetYes.disabled = true;
+    const result = await send("/api/paper/reset", jsonRequest("POST", { confirm: true }));
+    elements.resetYes.disabled = false;
+    if (result.error) {
+      showMessage(elements.resetError, result.error);
+      return;
+    }
+    applyReset(result.body);
+    closeResetConfirm();
+  }
+
+  // A preview shown while someone else trades or resets no longer describes the order: "all"
+  // would sell a different quantity, and the cash after it would be wrong.
+  function dropPreviewOfChangedAccount() {
+    if (state.pendingOrder === null || state.busy) return;
+    invalidatePreview();
+    showMessage(elements.formError, ACCOUNT_CHANGED_MESSAGE);
+  }
+
+  function applyReset(account) {
+    // Drops any trades load that started before the reset.
+    state.tradesLoadId += 1;
+    state.trades = [];
+    renderTrades();
+    dropPreviewOfChangedAccount();
+    applyAccount(account);
+    scheduleEquityReload();
+  }
+
+  function setUpReset() {
+    if (!elements.reset) return;
+    elements.resetOpen.addEventListener("click", openResetConfirm);
+    elements.resetNo.addEventListener("click", closeResetConfirm);
+    elements.resetYes.addEventListener("click", resetAccount);
+    elements.resetConfirm.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") closeResetConfirm();
+    });
+  }
+
+  // ---------- Public ----------
+
+  function loadAll() {
+    loadConfig();
+    loadAccount();
+    loadTrades();
+    loadEquity();
+  }
+
+  function handleMessage(message) {
+    if (!panel) return;
+    switch (message.type) {
+      case "paper_account_updated":
+        applyAccount(message.data);
+        break;
+      case "paper_trade":
+        dropPreviewOfChangedAccount();
+        addTrade(message.data);
+        scheduleEquityReload();
+        break;
+      case "paper_reset":
+        applyReset(message.data);
+        break;
+      default:
+        break;
+    }
+  }
+
+  // Called on every socket open: after a reconnect, what was missed is loaded again.
+  function connected() {
+    if (!panel) return;
+    if (state.connectedBefore) loadAll();
+    state.connectedBefore = true;
+  }
+
+  // Redraws with the pairs' decimals once /api/markets/meta has loaded.
+  function refresh() {
+    if (!panel) return;
+    renderAccount();
+    renderTrades();
+  }
+
+  function init() {
+    if (!panel) return;
+    setUpForm();
+    setUpEquity();
+    setUpReset();
+    loadAll();
+  }
+
+  return { init, handleMessage, connected, refresh };
+})();

@@ -155,6 +155,7 @@
     applyMarket(summary.market);
     // Redraws with the pair's decimals, even when the socket's copy was newer.
     renderMarket();
+    paperPanel.refresh();
   }
 
   // ---------- Chart interval in the URL ----------
@@ -239,6 +240,11 @@
       case "error":
         orderBookPanel.handleError(message.data.detail);
         break;
+      case "paper_account_updated":
+      case "paper_trade":
+      case "paper_reset":
+        paperPanel.handleMessage(message);
+        break;
       default:
         break;
     }
@@ -256,6 +262,7 @@
     displaySymbol: () => display,
     onFilterChange: () => {},
   });
+  paperPanel.init();
   document.addEventListener("keydown", handleShortcut);
 
   loadSummary();
@@ -264,6 +271,7 @@
     onOpen(send) {
       orderBookPanel.connected(send);
       pairMetaPanel.connected();
+      paperPanel.connected();
       // An alert that fired while the socket was down sent its message to nobody.
       if (connectedBefore) reloadAlerts();
       connectedBefore = true;

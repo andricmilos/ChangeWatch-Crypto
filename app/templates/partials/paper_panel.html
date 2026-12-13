@@ -1,0 +1,159 @@
+{# Virtual trading. The dashboard shows the whole account; the pair page (paper_pair set) shows
+   only that pair's position and the order form for it. paper.js fills everything in. #}
+<section id="paper-panel" class="panel panel-paper" aria-labelledby="paper-title"
+         {% if paper_pair %}data-symbol="{{ paper_pair.symbol }}" data-display="{{ paper_pair.display_symbol }}"{% endif %}>
+  <div class="paper-banner" role="note">
+    <h2 id="paper-title">Virtuelno trgovanje{% if paper_pair %} – {{ paper_pair.display_symbol }}{% endif %}</h2>
+    <span class="paper-badge">VIRTUELNO – bez pravog novca</span>
+  </div>
+  <p class="paper-note">Izmišljen novac – ništa se ne šalje berzi. Nalog je zajednički za sve posetioce.</p>
+
+  <p id="paper-loading" class="loading">Učitavanje naloga…</p>
+  <p id="paper-load-error" class="note-error" role="alert" hidden></p>
+  <p id="paper-disabled" class="paper-disabled" hidden>Virtuelno trgovanje je isključeno</p>
+
+  {% if paper_pair %}
+  <div id="paper-pair-position" class="paper-position" hidden>
+    <p class="paper-position-empty note-muted" hidden>Nemaš {{ paper_pair.display_symbol }} u virtuelnom nalogu.</p>
+    <dl class="paper-stats">
+      <div><dt>Količina</dt><dd data-field="quantity">—</dd></div>
+      <div><dt>Prosečna cena</dt><dd data-field="avg_price">—</dd></div>
+      <div><dt>Trenutna cena</dt><dd data-field="price">—</dd></div>
+      <div><dt>Vrednost</dt><dd data-field="market_value">—</dd></div>
+      <div><dt>Dobitak/gubitak</dt><dd><span data-field="unrealized_pnl">—</span> (<span data-field="unrealized_pnl_percent">—</span>)</dd></div>
+    </dl>
+  </div>
+  <div id="paper-pair-actions" class="paper-pair-actions" hidden>
+    <button type="button" class="paper-buy" data-open-side="buy">Kupi – virtuelno</button>
+    <button type="button" class="paper-sell" data-open-side="sell">Prodaj – virtuelno</button>
+  </div>
+  {% else %}
+  <dl id="paper-overview" class="paper-stats paper-overview" hidden>
+    <div><dt>Novac</dt><dd data-field="cash_balance">—</dd></div>
+    <div><dt>Vrednost pozicija</dt><dd data-field="positions_value">—</dd></div>
+    <div><dt>Ukupno (equity)</dt><dd data-field="equity">—</dd></div>
+    <div><dt>Dobitak/gubitak od početka</dt><dd><span data-field="total_pnl">—</span> (<span data-field="total_pnl_percent">—</span>)</dd></div>
+  </dl>
+  <p id="paper-overview-note" class="note-muted" hidden></p>
+  {% endif %}
+
+  <div class="paper-columns">
+    <form id="paper-form" class="paper-form" novalidate hidden>
+      <h3>Novi nalog</h3>
+      {% if paper_pair %}
+      <input type="hidden" name="symbol" value="{{ paper_pair.symbol }}">
+      {% else %}
+      <label class="paper-field">
+        Par
+        <select name="symbol">
+          {% for pair in pairs %}
+          <option value="{{ pair.symbol }}">{{ pair.display_symbol }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      {% endif %}
+      <div class="button-group paper-side" role="group" aria-label="Strana naloga">
+        <button type="button" class="toggle" data-side="buy" aria-pressed="true">Kupi</button>
+        <button type="button" class="toggle" data-side="sell" aria-pressed="false">Prodaj</button>
+      </div>
+      <div class="button-group paper-mode" role="group" aria-label="Unos u">
+        <button type="button" class="toggle" data-mode="eur" aria-pressed="true">Iznos u EUR</button>
+        <button type="button" class="toggle" data-mode="quantity" aria-pressed="false">Količina</button>
+      </div>
+      <label class="paper-field">
+        <span id="paper-amount-label">Iznos (EUR, sa naknadom)</span>
+        <input id="paper-amount" name="amount" type="text" inputmode="decimal" autocomplete="off"
+               placeholder="npr. 250">
+      </label>
+      <p id="paper-available" class="paper-available note-muted"></p>
+      <div class="paper-form-actions">
+        <button type="submit" class="note-button">Pregled</button>
+        <button type="button" id="paper-sell-all" class="note-button" hidden>Prodaj sve</button>
+      </div>
+
+      <div id="paper-preview" class="paper-preview" hidden>
+        <h4>Pregled naloga – VIRTUELNO</h4>
+        <dl class="paper-preview-list">
+          <div><dt>Cena</dt><dd><span data-field="price">—</span> <span data-field="price_source" class="note-muted"></span></dd></div>
+          <div><dt>Količina</dt><dd data-field="quantity">—</dd></div>
+          <div><dt>Vrednost</dt><dd data-field="notional">—</dd></div>
+          <div><dt>Naknada (približna)</dt><dd data-field="fee">—</dd></div>
+          <div><dt data-field="total_label">Ukupno</dt><dd data-field="total">—</dd></div>
+          <div><dt>Novac posle</dt><dd data-field="cash_after">—</dd></div>
+        </dl>
+        <p class="note-muted paper-preview-hint">Nalog se izvršava po ceni u trenutku potvrde.</p>
+        <div class="paper-form-actions">
+          <button type="button" id="paper-confirm" class="paper-confirm">Potvrdi – virtuelno</button>
+          <button type="button" id="paper-cancel" class="note-button">Otkaži</button>
+        </div>
+      </div>
+      <p id="paper-form-error" class="note-error" role="alert" hidden></p>
+      <p id="paper-form-success" class="paper-success" role="status" hidden></p>
+    </form>
+
+    {% if not paper_pair %}
+    <div class="paper-equity">
+      <div class="panel-header">
+        <h3>Vrednost naloga</h3>
+        <div class="button-group" role="group" aria-label="Period grafikona vrednosti">
+          <button type="button" class="toggle" data-equity-period="24h" aria-pressed="true">24h</button>
+          <button type="button" class="toggle" data-equity-period="7d" aria-pressed="false">7d</button>
+          <button type="button" class="toggle" data-equity-period="all" aria-pressed="false">Sve</button>
+        </div>
+      </div>
+      <div id="paper-equity-chart" class="paper-equity-chart"></div>
+      <p id="paper-equity-message" class="note-muted" hidden></p>
+    </div>
+    {% endif %}
+  </div>
+
+  {% if not paper_pair %}
+  <h3>Pozicije</h3>
+  <p id="paper-positions-empty" class="note-muted">Nema otvorenih pozicija.</p>
+  <div class="table-wrap">
+    <table class="markets paper-table" id="paper-positions" hidden>
+      <thead>
+        <tr>
+          <th>Par</th>
+          <th class="num">Količina</th>
+          <th class="num">Prosečna cena</th>
+          <th class="num">Trenutna cena</th>
+          <th class="num">Vrednost</th>
+          <th class="num">Dobitak/gubitak</th>
+          <th class="num">%</th>
+        </tr>
+      </thead>
+      <tbody id="paper-positions-body"></tbody>
+    </table>
+  </div>
+
+  <h3>Istorija trgovanja <span class="note-muted">(poslednjih 50)</span></h3>
+  <p id="paper-trades-empty" class="note-muted">Još nema trgovina.</p>
+  <div class="table-wrap paper-trades-wrap">
+    <table class="markets paper-table" id="paper-trades" hidden>
+      <thead>
+        <tr>
+          <th>Vreme</th>
+          <th>Par</th>
+          <th>Strana</th>
+          <th class="num">Količina</th>
+          <th class="num">Cena</th>
+          <th class="num">Naknada</th>
+          <th class="num">Ukupno</th>
+        </tr>
+      </thead>
+      <tbody id="paper-trades-body"></tbody>
+    </table>
+  </div>
+
+  <div id="paper-reset" class="paper-reset" hidden>
+    <button type="button" id="paper-reset-open" class="note-button">Vrati na početak</button>
+    <div id="paper-reset-confirm" class="paper-reset-confirm" hidden>
+      <p id="paper-reset-question"></p>
+      <button type="button" id="paper-reset-yes" class="paper-danger">Da, vrati na početak</button>
+      <button type="button" id="paper-reset-no" class="note-button">Otkaži</button>
+    </div>
+    <p id="paper-reset-error" class="note-error" role="alert" hidden></p>
+  </div>
+  {% endif %}
+</section>

@@ -1894,3 +1894,296 @@ button.tag-chip[aria-pressed="true"] {
     grid-column: auto;
   }
 }
+
+/* Virtual trading */
+
+.panel-paper {
+  grid-column: 1 / -1;
+  /* Without it the tables' nowrap width would widen the phone layout instead of scrolling. */
+  min-width: 0;
+  /* A virtual order must never be mistaken for a real one: yellow edge on the whole panel. */
+  border-color: var(--yellow);
+}
+
+.pair-page .panel-paper {
+  grid-column: span 2;
+}
+
+/* The VIRTUELNO label stays in view while the panel scrolls past. */
+.paper-banner {
+  position: sticky;
+  top: 0;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin: -16px -16px 0;
+  padding: 10px 16px;
+  background: var(--panel);
+  border-bottom: 1px solid var(--yellow);
+  border-radius: 8px 8px 0 0;
+}
+
+.paper-badge {
+  padding: 3px 10px;
+  border-radius: 10px;
+  background: var(--yellow);
+  color: #0d1117;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.paper-note {
+  margin: 10px 0 0;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.panel-paper h3 {
+  margin: 20px 0 8px;
+  font-size: 14px;
+}
+
+.panel-paper .loading,
+.panel-paper > .note-error,
+.panel-paper > .note-muted {
+  margin: 10px 0 0;
+}
+
+.paper-disabled {
+  margin: 12px 0 0;
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: 6px;
+  color: var(--muted);
+}
+
+.paper-disabled[hidden],
+.paper-stats[hidden],
+.paper-form[hidden],
+.paper-preview[hidden],
+.paper-success[hidden],
+.paper-position[hidden],
+.paper-pair-actions[hidden],
+.paper-reset[hidden],
+.paper-reset-confirm[hidden],
+.paper-table[hidden],
+.paper-mode[hidden],
+.paper-position-empty[hidden] {
+  display: none;
+}
+
+.paper-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px 16px;
+  margin: 12px 0 0;
+}
+
+.paper-stats dt {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.paper-stats dd {
+  margin: 2px 0 0;
+  font-size: 18px;
+  font-variant-numeric: tabular-nums;
+}
+
+.paper-position .paper-stats dd {
+  font-size: 15px;
+}
+
+.paper-position-empty {
+  margin: 12px 0 0;
+}
+
+.paper-pair-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 12px;
+}
+
+.paper-pair-actions button,
+.paper-confirm,
+.paper-danger {
+  padding: 6px 14px;
+  border-radius: 6px;
+  border: 1px solid transparent;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.paper-buy,
+.paper-confirm {
+  background: var(--green);
+  color: #0d1117;
+}
+
+.paper-sell,
+.paper-danger {
+  background: var(--red);
+  color: #0d1117;
+}
+
+.paper-confirm:disabled,
+.paper-danger:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
+.paper-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 16px;
+}
+
+@media (min-width: 1100px) {
+  .panel-paper:not([data-symbol]) .paper-columns {
+    grid-template-columns: minmax(280px, 2fr) minmax(0, 3fr);
+  }
+}
+
+.paper-form {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.paper-form h3,
+.paper-equity h3 {
+  margin: 16px 0 0;
+}
+
+.paper-equity .panel-header {
+  margin: 16px 0 8px;
+}
+
+.paper-equity .panel-header h3 {
+  margin: 0;
+}
+
+.paper-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: 100%;
+  max-width: 320px;
+  color: var(--muted);
+}
+
+.paper-field input,
+.paper-field select {
+  padding: 6px 10px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
+}
+
+.paper-available {
+  margin: 0;
+  font-size: 12px;
+}
+
+.paper-form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.paper-preview {
+  width: 100%;
+  max-width: 420px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-left: 3px solid var(--yellow);
+  border-radius: 6px;
+}
+
+.paper-preview h4 {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: var(--yellow);
+}
+
+.paper-preview-list {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+}
+
+.paper-preview-list div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.paper-preview-list dt {
+  color: var(--muted);
+}
+
+.paper-preview-list dd {
+  margin: 0;
+  text-align: right;
+  font-variant-numeric: tabular-nums;
+}
+
+.paper-preview-hint {
+  margin: 8px 0;
+  font-size: 12px;
+}
+
+.paper-success {
+  margin: 0;
+  color: var(--green);
+}
+
+.paper-equity-chart {
+  height: 260px;
+}
+
+.paper-trades-wrap {
+  max-height: 360px;
+  overflow-y: auto;
+}
+
+.paper-reset {
+  margin-top: 20px;
+}
+
+.paper-reset-confirm {
+  padding: 10px 12px;
+  border: 1px solid var(--red);
+  border-radius: 6px;
+}
+
+.paper-reset-confirm p {
+  margin: 0 0 10px;
+}
+
+.paper-reset-confirm button + button {
+  margin-left: 8px;
+}
+
+@media (max-width: 700px) {
+  .pair-page .panel-paper {
+    grid-column: auto;
+  }
+
+  .paper-stats dd {
+    font-size: 16px;
+  }
+
+  .paper-field {
+    max-width: none;
+  }
+}

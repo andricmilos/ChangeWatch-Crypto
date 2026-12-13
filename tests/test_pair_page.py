@@ -493,6 +493,22 @@ def test_pair_page_has_tags_and_note_section(client):
     assert 'class="pair-note-text" hidden' in html
 
 
+def test_pair_page_has_virtual_trading_for_this_pair(client):
+    html = client.get("/pair/BTCEUR").text
+
+    assert 'id="paper-panel"' in html
+    assert 'data-symbol="BTCEUR" data-display="BTC/EUR"' in html
+    assert "VIRTUELNO – bez pravog novca" in html
+    assert 'id="paper-pair-position"' in html
+    assert 'data-open-side="buy"' in html
+    assert 'data-open-side="sell"' in html
+    # The pair is fixed; the account-wide parts stay on the dashboard.
+    assert '<input type="hidden" name="symbol" value="BTCEUR">' in html
+    assert 'id="paper-positions"' not in html
+    assert 'id="paper-reset"' not in html
+    assert html.index('src="/static/js/paper.js"') < html.index('src="/static/js/pair.js"')
+
+
 def test_pair_page_has_chart_notes_list(client):
     html = client.get("/pair/BTCEUR").text
 
