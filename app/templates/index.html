@@ -36,12 +36,12 @@
         <p id="tags-manager-error" class="note-error" role="alert" hidden></p>
       </section>
       <p id="loading" class="loading">Učitavanje cena…</p>
-      <div class="table-wrap">
+      <div class="table-wrap markets-wrap">
         <table class="markets">
           <thead>
             <tr>
               <th class="star-cell"><span class="visually-hidden">Watchlist</span></th>
-              <th aria-sort="none"><button type="button" class="sort" data-sort="pair">Par</button></th>
+              <th class="col-pair" aria-sort="none"><button type="button" class="sort" data-sort="pair">Par</button></th>
               <th class="num" aria-sort="none"><button type="button" class="sort" data-sort="last_price">Cena</button></th>
               <th class="num">24h promena <span data-glossary="change24h"></span></th>
               <th class="num col-rolling" aria-sort="none"><button type="button" class="sort" data-sort="change_1h_percent">1h %</button> <span data-glossary="rolling"></span></th>
@@ -188,7 +188,7 @@
         <table class="markets history-table">
           <thead>
             <tr>
-              <th>Par</th>
+              <th class="col-pair">Par</th>
               <th class="num">Cena tada</th>
               <th class="num">Cena sada</th>
               <th class="num">Vrednost danas</th>

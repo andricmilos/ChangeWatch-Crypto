@@ -269,6 +269,23 @@ h2 {
   font-variant-numeric: tabular-nums;
 }
 
+/* The wrap must be the vertical scroller too: its overflow-x already makes it the sticky
+   header's scroll container, so a header pinned to the page scroll is not possible. */
+.markets-wrap {
+  max-height: 70vh;
+  overflow-y: auto;
+}
+
+.markets-wrap thead th {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: var(--panel);
+  /* A collapsed border stays behind with the rows, so the line is drawn by the header itself. */
+  border-bottom: 0;
+  box-shadow: inset 0 -1px 0 var(--border);
+}
+
 .markets td.markets-empty {
   padding: 24px 10px;
   text-align: center;
@@ -1338,6 +1355,26 @@ button.tag-chip[aria-pressed="true"] {
   .markets .col-rolling,
   .markets .col-book {
     display: none;
+  }
+
+  /* The pair name stays in view while a table scrolls sideways. Opaque, so the scrolled
+     cells do not show through it. */
+  .markets td.pair,
+  .markets th.col-pair {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    background-color: var(--panel);
+  }
+
+  .markets-wrap th.col-pair {
+    z-index: 3;
+  }
+
+  /* The opaque background would hide the row highlight, so it is repeated on top of it. */
+  #markets-body tr:hover td.pair,
+  #markets-body tr.is-selected td.pair {
+    background-image: linear-gradient(rgba(88, 166, 255, 0.08), rgba(88, 166, 255, 0.08));
   }
 
   /* Tags go under the pair name, and the "⋯" panel becomes a full-width sheet. A grid keeps
