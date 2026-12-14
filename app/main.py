@@ -32,7 +32,11 @@ from app.api.routes_status import router as status_router
 from app.api.routes_watchlist import router as watchlist_router
 from app.config import get_settings, settings_summary
 from app.database import SessionLocal, get_session, init_db
-from app.middleware import NoStoreLiveDataMiddleware, RequestTimingMiddleware
+from app.middleware import (
+    NoStoreLiveDataMiddleware,
+    RequestIdFilter,
+    RequestTimingMiddleware,
+)
 from app.schemas.error import ErrorResponse
 from app.schemas.orderbook import OrderBookSnapshot
 from app.services.alert_service import AlertService
@@ -56,11 +60,14 @@ from app.websocket.manager import ConnectionManager
 from app.websocket.routes import market_event_message, orderbook_message
 from app.websocket.routes import router as websocket_router
 
-LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+LOG_FORMAT = "%(asctime)s %(levelname)s [req=%(request_id)s] %(name)s: %(message)s"
 
 
 def configure_logging(level: str) -> None:
-    logging.basicConfig(level=level.upper(), format=LOG_FORMAT)
+    handler = logging.StreamHandler()
+    # On the handler, not a logger: a logger's filters skip records from its child loggers.
+    handler.addFilter(RequestIdFilter())
+    logging.basicConfig(level=level.upper(), format=LOG_FORMAT, handlers=[handler])
     # uvicorn sets up its own handlers before importing the app; handing its records to
     # the root logger gives server and application lines the same format.
     for name in ("uvicorn", "uvicorn.error", "uvicorn.access"):

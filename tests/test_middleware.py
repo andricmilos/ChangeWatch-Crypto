@@ -1,6 +1,8 @@
+import asyncio
 import logging
 import re
 
+import httpx
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -8,8 +10,12 @@ from fastapi.testclient import TestClient
 
 from app.api.dependencies import get_market_service
 from app.config import Settings
-from app.main import app
-from app.middleware import NoStoreLiveDataMiddleware, RequestTimingMiddleware
+from app.main import LOG_FORMAT, app
+from app.middleware import (
+    NoStoreLiveDataMiddleware,
+    RequestIdFilter,
+    RequestTimingMiddleware,
+)
 from app.services.market_data_service import MarketDataService
 
 MIDDLEWARE_LOGGER = "app.middleware"
@@ -187,3 +193,98 @@ def test_app_static_file_is_not_marked_no_store(client):
 
     assert response.status_code == 200
     assert "no-store" not in response.headers.get("Cache-Control", "")
+
+
+ROUTE_LOGGER = "tests.request_id_route"
+
+
+@pytest.fixture
+def request_id_lines(caplog):
+    """Formats captured records like the app's log handler, with the same filter."""
+    caplog.set_level(logging.INFO, logger=ROUTE_LOGGER)
+    request_id_filter = RequestIdFilter()
+    caplog.handler.addFilter(request_id_filter)
+    formatter = logging.Formatter(LOG_FORMAT)
+
+    def lines(message_prefix: str) -> list[str]:
+        return [
+            formatter.format(record)
+            for record in caplog.records
+            if record.name == ROUTE_LOGGER and record.getMessage().startswith(message_prefix)
+        ]
+
+    yield lines
+    caplog.handler.removeFilter(request_id_filter)
+
+
+def make_request_id_app(barrier: asyncio.Barrier | None = None) -> FastAPI:
+    test_app = FastAPI()
+    test_app.add_middleware(RequestTimingMiddleware)
+    route_logger = logging.getLogger(ROUTE_LOGGER)
+
+    @test_app.get("/api/work/{name}")
+    async def work(name: str) -> dict[str, str]:
+        route_logger.info("work %s started", name)
+        if barrier is not None:
+            # Both requests are in flight here, so their log lines interleave.
+            await barrier.wait()
+        route_logger.info("work %s finished", name)
+        return {"name": name}
+
+    return test_app
+
+
+def test_response_has_generated_request_id(client):
+    response = client.get("/api/markets")
+
+    assert re.fullmatch(r"[0-9a-f]{8}", response.headers["X-Request-ID"])
+
+
+def test_valid_client_request_id_is_returned():
+    client = TestClient(make_request_id_app())
+
+    response = client.get("/api/work/a", headers={"X-Request-ID": "trace-42-ABC"})
+
+    assert response.headers["X-Request-ID"] == "trace-42-ABC"
+
+
+@pytest.mark.parametrize("bad_id", ["has space", "semi;colon", "x" * 65, "line\tbreak"])
+def test_invalid_client_request_id_is_replaced(bad_id):
+    client = TestClient(make_request_id_app())
+
+    response = client.get("/api/work/a", headers={"X-Request-ID": bad_id})
+
+    assert re.fullmatch(r"[0-9a-f]{8}", response.headers["X-Request-ID"])
+
+
+def test_route_log_line_contains_request_id(request_id_lines):
+    client = TestClient(make_request_id_app())
+
+    response = client.get("/api/work/a")
+
+    request_id = response.headers["X-Request-ID"]
+    lines = request_id_lines("work a")
+    assert len(lines) == 2
+    assert all(f"[req={request_id}] " in line for line in lines)
+
+
+def test_log_outside_request_has_no_request_id(request_id_lines):
+    logging.getLogger(ROUTE_LOGGER).info("work in background")
+
+    assert request_id_lines("work in background")[0].count("[req=-] ") == 1
+
+
+async def test_concurrent_requests_log_their_own_request_id(request_id_lines):
+    transport = httpx.ASGITransport(app=make_request_id_app(asyncio.Barrier(2)))
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        response_a, response_b = await asyncio.gather(
+            client.get("/api/work/a"), client.get("/api/work/b")
+        )
+
+    id_a = response_a.headers["X-Request-ID"]
+    id_b = response_b.headers["X-Request-ID"]
+    assert id_a != id_b
+    for name, request_id in (("a", id_a), ("b", id_b)):
+        lines = request_id_lines(f"work {name}")
+        assert len(lines) == 2
+        assert all(f"[req={request_id}] " in line for line in lines)

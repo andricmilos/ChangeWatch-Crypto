@@ -1,9 +1,11 @@
 import logging
 import re
 import time
+import uuid
 from collections.abc import Callable
+from contextvars import ContextVar
 
-from starlette.datastructures import MutableHeaders
+from starlette.datastructures import Headers, MutableHeaders
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 logger = logging.getLogger(__name__)
@@ -19,10 +21,37 @@ LIVE_DATA_PATH = re.compile(
     r"^/health$|^/ready$|^/api/status$|^/api/convert$|^/api/markets(/[^/]+(/orderbook)?)?$"
     r"|^/api/pairs/[^/]+/summary$|^/api/paper(/.*)?$"
 )
+REQUEST_ID_HEADER = "X-Request-ID"
+# A client-chosen ID ends up in every log line, so it must not carry spaces, newlines or
+# other characters that could forge or break a line.
+VALID_REQUEST_ID = re.compile(r"[A-Za-z0-9-]{1,64}")
+NO_REQUEST_ID = "-"
+
+# A ContextVar, not a global: concurrent requests run in separate asyncio tasks, and each
+# task sees only the value set in its own context.
+request_id_var: ContextVar[str] = ContextVar("request_id", default=NO_REQUEST_ID)
+
+
+class RequestIdFilter(logging.Filter):
+    """Adds `request_id` to every record, so the format can use "[req=%(request_id)s]"."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        record.request_id = request_id_var.get()
+        return True
+
+
+def choose_request_id(client_value: str | None) -> str:
+    """The client's X-Request-ID when it is valid, otherwise a new short ID."""
+    if client_value is not None and VALID_REQUEST_ID.fullmatch(client_value):
+        return client_value
+    return uuid.uuid4().hex[:8]
 
 
 class RequestTimingMiddleware:
-    """Logs one line per HTTP request and adds a Server-Timing header to the response.
+    """Logs one line per HTTP request and adds Server-Timing and X-Request-ID headers.
+
+    The request ID is set in `request_id_var` for the whole request, so every log line
+    written while handling it (including this one) carries the same ID.
 
     Plain ASGI instead of BaseHTTPMiddleware: WebSocket scopes pass through untouched,
     and exceptions reach the app's error handlers unchanged.
@@ -39,6 +68,8 @@ class RequestTimingMiddleware:
 
         start = self.clock()
         status = 500
+        request_id = choose_request_id(Headers(scope=scope).get(REQUEST_ID_HEADER))
+        token = request_id_var.set(request_id)
 
         async def send_with_timing(message: Message) -> None:
             nonlocal status
@@ -46,6 +77,7 @@ class RequestTimingMiddleware:
                 status = message["status"]
                 headers = MutableHeaders(scope=message)
                 headers.append("Server-Timing", f"app;dur={self._elapsed_ms(start):.1f}")
+                headers[REQUEST_ID_HEADER] = request_id
             await send(message)
 
         try:
@@ -54,7 +86,10 @@ class RequestTimingMiddleware:
             # Re-raised so the app's exception handler still builds the 500 response.
             log_request(scope, 500, self._elapsed_ms(start))
             raise
-        log_request(scope, status, self._elapsed_ms(start))
+        else:
+            log_request(scope, status, self._elapsed_ms(start))
+        finally:
+            request_id_var.reset(token)
 
     def _elapsed_ms(self, start: float) -> float:
         return (self.clock() - start) * 1000
