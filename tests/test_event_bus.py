@@ -209,7 +209,8 @@ async def test_failing_subscriber_keeps_its_worker_running(caplog):
         await bus.join()
 
     assert prices(handled) == [Decimal("70001")]
-    assert subscription.worker is not None and not subscription.worker.done()
+    assert subscription.worker is not None
+    assert not subscription.worker.done()
     assert "flaky failed" in caplog.text
     await bus.stop()
 
@@ -261,7 +262,8 @@ def warnings_in(caplog) -> list[str]:
 
 def test_latency_window_keeps_the_last_samples_only():
     window = LatencyWindow(size=1000)
-    assert window.average() is None and window.p95() is None
+    assert window.average() is None
+    assert window.p95() is None
 
     for _ in range(500):
         window.add(10.0)  # pushed out by the 1000 below
@@ -413,7 +415,8 @@ async def test_one_slow_subscriber_under_load(caplog):
     assert len(alerts_received) == LOAD_EVENTS
     for fast in (fast_keep_all, fast_latest):
         p95 = fast.latencies.p95()
-        assert p95 is not None and p95 < FAST_P95_LIMIT_SECONDS, (fast.name, p95)
+        assert p95 is not None, fast.name
+        assert p95 < FAST_P95_LIMIT_SECONDS, (fast.name, p95)
         assert fast.dropped == 0
 
     # The slow one fell behind but lost nothing: 1 event with its worker, the rest waiting.
@@ -421,7 +424,8 @@ async def test_one_slow_subscriber_under_load(caplog):
     assert slow.queue.qsize() == LOAD_EVENTS - 1
     assert slow.max_size_seen == LOAD_EVENTS - 1
     warnings = warnings_in(caplog)
-    assert len(warnings) == 1 and "candle_storage" in warnings[0]
+    assert len(warnings) == 1
+    assert "candle_storage" in warnings[0]
 
     stuck_storage.gate.set()
     await bus.stop()

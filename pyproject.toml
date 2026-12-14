@@ -10,7 +10,10 @@ target-version = "py312"
 extend-exclude = ["docs"]
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "B", "UP", "ASYNC"]
+select = ["E", "F", "I", "B", "UP", "ASYNC", "SIM", "RUF", "PT", "C4", "RET", "PTH"]
+# Intentional typography in UI text and API docs (asserted verbatim by tests); RUF001-003
+# stay on so other look-alikes, e.g. Cyrillic letters typed by mistake, are still caught.
+allowed-confusables = ["–", "×", "−"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

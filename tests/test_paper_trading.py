@@ -362,12 +362,12 @@ async def test_failure_mid_order_changes_nothing(
         raise RuntimeError("disk full")
 
     monkeypatch.setattr(paper_trading_service, "Trade", broken_trade)
-    request = OrderRequest("BTCEUR", side, amount_eur=D("100")) if side == "buy" else None
+    if side == "buy":
+        order = paper.execute(OrderRequest("BTCEUR", side, amount_eur=D("100")))
+    else:
+        order = paper.sell("BTCEUR", quantity=D("0.005"))
     with pytest.raises(RuntimeError):
-        if request is not None:
-            await paper.execute(request)
-        else:
-            await paper.sell("BTCEUR", quantity=D("0.005"))
+        await order
 
     account, [position], trades = await stored(session_factory)
     assert account.cash_balance == before_account.cash_balance

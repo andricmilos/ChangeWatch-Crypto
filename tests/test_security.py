@@ -234,9 +234,11 @@ def test_101st_websocket_is_closed_with_1013(client, manager):
     for _ in range(MAX_CONNECTIONS):
         manager.active_connections.add(object())
 
-    with client.websocket_connect("/ws/market") as websocket:
-        with pytest.raises(WebSocketDisconnect) as closed:
-            websocket.receive_json()
+    with (
+        client.websocket_connect("/ws/market") as websocket,
+        pytest.raises(WebSocketDisconnect) as closed,
+    ):
+        websocket.receive_json()
 
     assert closed.value.code == 1013
     assert len(manager.active_connections) == MAX_CONNECTIONS

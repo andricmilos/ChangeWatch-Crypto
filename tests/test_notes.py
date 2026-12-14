@@ -104,7 +104,8 @@ def test_create_note(client):
     assert body["symbol"] == "BTCEUR"
     assert body["time_ms"] == time_ms
     assert body["text"] == "Breakout above range"
-    assert body["created_at"] and body["updated_at"]
+    assert body["created_at"]
+    assert body["updated_at"]
 
 
 def test_update_note_changes_only_text(client):

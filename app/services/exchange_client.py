@@ -10,6 +10,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from itertools import pairwise
 from typing import Any, Literal
 
 import httpx
@@ -325,7 +326,7 @@ def _parse_depth_side(levels: Any, symbol: str, side: str) -> list[tuple[Decimal
 
 
 def _is_strictly_ordered(prices: list[Decimal], descending: bool) -> bool:
-    pairs = zip(prices, prices[1:], strict=False)
+    pairs = pairwise(prices)
     if descending:
         return all(first > second for first, second in pairs)
     return all(first < second for first, second in pairs)
