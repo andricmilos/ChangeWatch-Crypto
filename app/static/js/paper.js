@@ -11,7 +11,9 @@
 // - amounts arrive as strings; Number() is used only to format them for display;
 // - with PAPER_TRADING_ENABLED=false the form and the reset are not shown;
 // - a limit order has a fixed price, so it is placed without a preview: the form shows what
-//   it would reserve, and paper_limit_order_updated keeps the list of open orders current.
+//   it would reserve, and paper_limit_order_updated keeps the list of open orders current;
+// - 25% / 50% / 75% / Max only fill the field (exactly, from the server's strings) and ask for
+//   a preview; the server still sizes and checks the order, and only "Potvrdi" executes it.
 
 const paperPanel = (() => {
   const TRADES_LIMIT = 50;
@@ -67,6 +69,7 @@ const paperPanel = (() => {
     modeButtons: [...panel.querySelectorAll("[data-mode]")],
     amount: byId("paper-amount"),
     amountLabel: byId("paper-amount-label"),
+    percentButtons: [...panel.querySelectorAll("[data-percent]")],
     limitField: byId("paper-limit-field"),
     limitPrice: byId("paper-limit-price"),
     limitHint: byId("paper-limit-hint"),
@@ -178,6 +181,34 @@ const paperPanel = (() => {
     setCell(container, field, text, value ?? "");
   }
 
+  // ---------- Exact amounts ----------
+
+  // A decimal string from the server ("9750.28", "0E-8") as a whole number of 10^-decimals,
+  // cut toward zero, so a share of a balance is never rounded up past it; null if not a number.
+  function toUnits(text, decimals) {
+    const match = /^(-?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(String(text ?? "").trim());
+    if (!match || match[2] + (match[3] ?? "") === "") return null;
+    const [, sign, integer, fraction = "", exponent = "0"] = match;
+    const digits = integer + fraction;
+    const kept = integer.length + Number(exponent) + decimals;
+    let units = 0n;
+    if (kept >= digits.length) {
+      units = BigInt(digits + "0".repeat(kept - digits.length));
+    } else if (kept > 0) {
+      units = BigInt(digits.slice(0, kept));
+    }
+    return sign ? -units : units;
+  }
+
+  // 1234500n with 8 decimals -> "0.012345": a dot and no trailing zeros, as the API takes it.
+  function fromUnits(units, decimals) {
+    const text = units.toString().padStart(decimals + 1, "0");
+    if (decimals === 0) return text;
+    const fraction = text.slice(-decimals).replace(/0+$/, "");
+    const integer = text.slice(0, -decimals);
+    return fraction ? `${integer}.${fraction}` : integer;
+  }
+
   // ---------- Requests ----------
 
   function jsonRequest(method, body) {
@@ -256,6 +287,7 @@ const paperPanel = (() => {
     if (elements.positions) renderPositions();
     if (elements.pairPosition) renderPairPosition();
     renderAvailable();
+    renderPercentButtons();
   }
 
   function renderOverview() {
@@ -446,6 +478,7 @@ const paperPanel = (() => {
     elements.submit.textContent = limit ? "Postavi limit – virtuelno" : "Pregled";
     elements.sellAll.textContent = limit ? "Prodaj sve po limitu" : "Prodaj sve";
     renderAvailable();
+    renderPercentButtons();
     renderReservation();
   }
 
@@ -472,6 +505,57 @@ const paperPanel = (() => {
         ? ` (rezervisano za limit naloge: ${quantityText(position.reserved_quantity, symbol)})`
         : "";
     elements.available.textContent = `Raspoloživo: ${quantityText(available, symbol)}${note}`;
+  }
+
+  // The field's value for a share of what is available (reservations of limit orders excluded),
+  // or null when it comes to nothing. The server still sizes and checks the order.
+  function percentAmount(percent) {
+    if (state.account === null) return null;
+    const share = BigInt(percent);
+    if (state.side === "buy") {
+      // amount_eur already includes the fee, and when the fee's rounding would go a cent over,
+      // the server buys one step less: Max = all available cash passes.
+      const cents = toUnits(state.account.available_cash, 2);
+      if (cents === null || cents <= 0n) return null;
+      return fromUnits((cents * share) / 100n, 2);
+    }
+    const symbol = currentSymbol();
+    const position = positionOf(symbol);
+    const quantity = toUnits(position?.quantity, 8);
+    const reserved = toUnits(position?.reserved_quantity, 8);
+    if (quantity === null || reserved === null) return null;
+    const available = quantity - reserved;
+    if (available <= 0n) return null;
+    // Max is exactly the available quantity, so the rest is sold even below the minimum.
+    if (percent === 100) return fromUnits(available, 8);
+    const step = 10n ** BigInt(8 - Math.min(quantityDecimals(symbol) ?? 8, 8));
+    const units = ((available * share) / 100n / step) * step;
+    return units > 0n ? fromUnits(units, 8) : null;
+  }
+
+  function renderPercentButtons() {
+    for (const button of elements.percentButtons) {
+      const amount = percentAmount(Number(button.dataset.percent));
+      button.disabled = !enabled() || state.busy || amount === null;
+    }
+  }
+
+  // Fills the field and asks for a preview; nothing is executed without "Potvrdi".
+  function applyPercent(percent) {
+    if (state.busy || !enabled()) return;
+    const amount = percentAmount(percent);
+    if (amount === null) return;
+    // A buy by a share of the cash is an EUR amount; a sell is always a quantity.
+    if (state.side === "buy") state.mode = "eur";
+    elements.amount.value = amount.replace(".", ",");
+    clearMessages();
+    renderForm();
+    if (state.orderType === "limit") {
+      // A limit order has no preview: the reservation line shows what it would hold back.
+      invalidatePreview();
+      return;
+    }
+    requestPreview(false);
   }
 
   // Display only: what a limit order would hold back; the server works out the exact amount.
@@ -542,6 +626,7 @@ const paperPanel = (() => {
     for (const button of [elements.submit, elements.sellAll, elements.confirm]) {
       button.disabled = busy;
     }
+    renderPercentButtons();
   }
 
   async function requestPreview(sellAll) {
@@ -697,6 +782,9 @@ const paperPanel = (() => {
         clearMessages();
         renderForm();
       });
+    }
+    for (const button of elements.percentButtons) {
+      button.addEventListener("click", () => applyPercent(Number(button.dataset.percent)));
     }
     for (const button of panel.querySelectorAll("[data-open-side]")) {
       button.addEventListener("click", () => openForm(button.dataset.openSide));

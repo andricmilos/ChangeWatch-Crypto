@@ -2154,6 +2154,16 @@ button.tag-chip[aria-pressed="true"] {
   padding: 2px 8px;
 }
 
+.paper-percent {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.paper-percent .note-button {
+  padding: 2px 10px;
+}
+
 .paper-form-actions {
   display: flex;
   flex-wrap: wrap;

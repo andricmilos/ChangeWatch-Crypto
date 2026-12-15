@@ -69,6 +69,12 @@
         <input id="paper-amount" name="amount" type="text" inputmode="decimal" autocomplete="off"
                placeholder="npr. 250">
       </label>
+      <div class="paper-percent" role="group" aria-label="Deo raspoloživog">
+        <button type="button" class="note-button" data-percent="25" disabled>25%</button>
+        <button type="button" class="note-button" data-percent="50" disabled>50%</button>
+        <button type="button" class="note-button" data-percent="75" disabled>75%</button>
+        <button type="button" class="note-button" data-percent="100" disabled>Max</button>
+      </div>
       <label id="paper-limit-field" class="paper-field" hidden>
         Limit cena (EUR)
         <input id="paper-limit-price" name="limit_price" type="text" inputmode="decimal"
