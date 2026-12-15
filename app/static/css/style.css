@@ -2046,6 +2046,21 @@ button.tag-chip[aria-pressed="true"] {
   font-size: 15px;
 }
 
+.paper-trade-stats {
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 8px;
+}
+
+.paper-trade-stats > div {
+  padding: 6px 10px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.paper-trade-stats dd {
+  font-size: 15px;
+}
+
 .paper-position-empty {
   margin: 12px 0 0;
 }

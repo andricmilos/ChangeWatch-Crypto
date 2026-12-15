@@ -14,7 +14,9 @@ from app.api.rate_limit import write_limiter
 from app.config import Settings
 from app.database import Base
 from app.main import app
+from app.models import Trade
 from app.schemas.market import MarketTicker
+from app.services.exchange_client import datetime_to_ms
 from app.services.market_data_service import MarketDataService
 from app.services.paper_trading_service import PaperTradingService
 from tests.test_openapi import assert_errors_match, over_limit
@@ -301,6 +303,140 @@ def test_reset_deletes_equity_history(client):
     client.post("/api/paper/reset", json={"confirm": True})
 
     assert client.get("/api/paper/equity").json()["items"] == []
+
+
+# ---------- Statistics ----------
+
+STATS_START = datetime(2026, 12, 1, tzinfo=UTC)
+EMPTY_STATS = {
+    "virtual": True,
+    "trades": 0,
+    "buys": 0,
+    "sells": 0,
+    "fees_eur": "0.00",
+    "realized_pnl_eur": "0.00",
+    "win_rate_percent": None,
+    "best_sell": None,
+    "worst_sell": None,
+    "most_traded": None,
+}
+
+
+async def add_trades(
+    session_factory: async_sessionmaker[AsyncSession], *rows: tuple[str, str, str, str | None]
+) -> None:
+    """(symbol, side, fee, realized_pnl) rows, executed a minute apart from STATS_START."""
+    async with session_factory() as session, session.begin():
+        for minute, (symbol, side, fee, pnl) in enumerate(rows):
+            session.add(
+                Trade(
+                    account_id=1,
+                    symbol=symbol,
+                    side=side,
+                    order_type="market",
+                    quantity=Decimal("0.01"),
+                    price=Decimal("50000"),
+                    price_source="ask" if side == "buy" else "bid",
+                    notional=Decimal("500.00"),
+                    fee=Decimal(fee),
+                    cash_change=Decimal("0"),
+                    realized_pnl=None if pnl is None else Decimal(pnl),
+                    cash_after=Decimal("10000.00"),
+                    executed_at=STATS_START + timedelta(minutes=minute),
+                )
+            )
+
+
+def minute_ms(minute: int) -> int:
+    return datetime_to_ms(STATS_START + timedelta(minutes=minute))
+
+
+def test_stats_of_an_empty_account(client):
+    assert client.get("/api/paper/stats").json() == EMPTY_STATS
+
+
+async def test_stats_with_mixed_gains_and_losses(client, session_factory):
+    await add_trades(
+        session_factory,
+        ("BTCEUR", "buy", "1.00", None),
+        ("ETHEUR", "buy", "0.30", None),
+        ("BTCEUR", "sell", "0.50", "12.40"),
+        ("ETHEUR", "sell", "0.25", "-3.10"),
+        ("BTCEUR", "sell", "0.10", "0.00"),  # breaking even is not a successful sell
+        ("BTCEUR", "sell", "0.07", "0.01"),
+        ("ETHEUR", "sell", "0.20", "-20.05"),
+        ("ETHEUR", "sell", "0.10", "5.55"),
+        ("BTCEUR", "sell", "0.10", "1.00"),
+    )
+
+    body = client.get("/api/paper/stats").json()
+
+    # 0.1 + 0.2 summed as floats would not give exactly 0.30; the fees are summed in cents.
+    assert (body["trades"], body["buys"], body["sells"]) == (9, 2, 7)
+    assert body["fees_eur"] == "2.62"
+    assert body["realized_pnl_eur"] == "-4.19"
+    assert body["win_rate_percent"] == "57.1"  # 4 of 7
+    assert body["best_sell"]["symbol"] == "BTCEUR"
+    assert body["best_sell"]["realized_pnl"] == "12.40"
+    assert body["best_sell"]["executed_at"].startswith("2026-12-01T00:02:00")
+    assert body["worst_sell"]["symbol"] == "ETHEUR"
+    assert body["worst_sell"]["realized_pnl"] == "-20.05"
+    assert body["most_traded"] == {"symbol": "BTCEUR", "trades": 5}
+
+
+def test_stats_with_only_buys(client):
+    order(client)
+
+    body = client.get("/api/paper/stats").json()
+
+    assert (body["trades"], body["buys"], body["sells"]) == (1, 1, 0)
+    assert body["fees_eur"] == "1.00"
+    assert body["realized_pnl_eur"] == "0.00"
+    assert body["win_rate_percent"] is None
+    assert body["best_sell"] is None
+    assert body["worst_sell"] is None
+    assert body["most_traded"] == {"symbol": "BTCEUR", "trades": 1}
+
+
+async def test_stats_of_a_period(client, session_factory):
+    await add_trades(
+        session_factory,
+        ("BTCEUR", "sell", "0.10", "1.00"),
+        ("ETHEUR", "sell", "0.20", "-2.00"),
+        ("BTCEUR", "sell", "0.30", "3.00"),
+    )
+
+    # Both ends are inclusive.
+    middle = {"from_ms": minute_ms(1), "to_ms": minute_ms(1)}
+    body = client.get("/api/paper/stats", params=middle).json()
+    assert (body["trades"], body["fees_eur"], body["realized_pnl_eur"]) == (1, "0.20", "-2.00")
+    assert body["win_rate_percent"] == "0.0"
+    assert body["best_sell"]["symbol"] == body["worst_sell"]["symbol"] == "ETHEUR"
+
+    body = client.get("/api/paper/stats", params={"from_ms": minute_ms(1)}).json()
+    assert (body["trades"], body["realized_pnl_eur"], body["win_rate_percent"]) == (
+        2,
+        "1.00",
+        "50.0",
+    )
+
+    after = {"from_ms": minute_ms(3)}
+    assert client.get("/api/paper/stats", params=after).json() == EMPTY_STATS
+
+
+@pytest.mark.parametrize("params", [{"from_ms": 2, "to_ms": 1}, {"from_ms": -1}, {"to_ms": "soon"}])
+def test_stats_bad_period_is_422(client, params):
+    assert client.get("/api/paper/stats", params=params).status_code == 422
+
+
+def test_reset_clears_stats(client):
+    order(client)
+    order(client, side="sell", amount_eur=None, all=True)
+    assert client.get("/api/paper/stats").json()["sells"] == 1
+
+    client.post("/api/paper/reset", json={"confirm": True})
+
+    assert client.get("/api/paper/stats").json() == EMPTY_STATS
 
 
 # ---------- Limit orders ----------

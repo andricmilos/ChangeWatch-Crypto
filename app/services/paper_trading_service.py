@@ -11,13 +11,14 @@ from collections.abc import Awaitable, Callable, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from decimal import Decimal
+from decimal import ROUND_HALF_UP, Decimal
 from typing import Any, cast
 
 from pydantic import BaseModel
-from sqlalchemy import delete, func, select, update
+from sqlalchemy import ColumnElement, Float, Integer, case, delete, func, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.orm import InstrumentedAttribute
 
 from app.config import Settings
 from app.models.paper import (
@@ -35,15 +36,19 @@ from app.schemas.paper import (
     LimitOrderOut,
     LimitOrderResult,
     MarketOrderResult,
+    MostTraded,
     OrderPreview,
     PaperConfig,
     PositionView,
     PriceSource,
+    SellHighlight,
     Side,
     TradeOut,
+    TradeStats,
 )
 from app.services import paper_math
 from app.services.converter import pick_price
+from app.services.exchange_client import ms_to_datetime
 from app.services.market_data_service import MarketDataService, MarketEvent
 from app.services.paper_math import BuyFill, OrderRejected, SellFill
 from app.services.precision_service import PrecisionService
@@ -53,6 +58,7 @@ logger = logging.getLogger(__name__)
 
 TRADING_DISABLED = "Virtuelno trgovanje je isključeno na ovom serveru"
 ZERO_EUR = Decimal("0.00")
+WIN_RATE_STEP = Decimal("0.1")
 SNAPSHOT_INTERVAL_SECONDS = 5 * 60
 SNAPSHOT_RETENTION_MS = 90 * 24 * 60 * 60 * 1000
 # Price ticks refresh the browsers' valuation at most this often.
@@ -578,6 +584,55 @@ class PaperTradingService:
         async with self.session_factory() as session:
             return list(await session.scalars(query))
 
+    async def trade_stats(self, from_ms: int | None = None, to_ms: int | None = None) -> TradeStats:
+        """Totals of the trades executed in the period (both ends inclusive), counted in SQL."""
+        period = [Trade.account_id == ACCOUNT_ID]
+        if from_ms is not None:
+            period.append(Trade.executed_at >= ms_to_datetime(from_ms))
+        if to_ms is not None:
+            period.append(Trade.executed_at <= ms_to_datetime(to_ms))
+        sell = Trade.side == "sell"
+        pnl = Trade.realized_pnl.cast(Float)
+        totals_query = select(
+            func.count(),
+            func.count(case((Trade.side == "buy", 1))),
+            func.count(case((sell, 1))),
+            func.count(case((pnl > 0, 1))),
+            func.coalesce(func.sum(_cents(Trade.fee)), 0),
+            func.coalesce(func.sum(_cents(Trade.realized_pnl)), 0),
+        ).where(*period)
+        sells = select(Trade).where(*period, sell).limit(1)
+        trade_count = func.count().label("trade_count")
+        most_traded_query = (
+            select(Trade.symbol, trade_count)
+            .where(*period)
+            .group_by(Trade.symbol)
+            .order_by(trade_count.desc(), Trade.symbol)
+            .limit(1)
+        )
+        async with self.session_factory() as session:
+            totals = (await session.execute(totals_query)).one()
+            # The earliest trade wins a tie.
+            best = await session.scalar(sells.order_by(pnl.desc(), Trade.id))
+            worst = await session.scalar(sells.order_by(pnl, Trade.id))
+            most_traded = (await session.execute(most_traded_query)).first()
+        trades, buys, sell_count, winning, fee_cents, pnl_cents = totals
+        return TradeStats(
+            trades=trades,
+            buys=buys,
+            sells=sell_count,
+            fees_eur=Decimal(fee_cents).scaleb(-2),
+            realized_pnl_eur=Decimal(pnl_cents).scaleb(-2),
+            win_rate_percent=_win_rate(winning, sell_count),
+            best_sell=_sell_highlight(best),
+            worst_sell=_sell_highlight(worst),
+            most_traded=(
+                None
+                if most_traded is None
+                else MostTraded(symbol=most_traded.symbol, trades=most_traded.trade_count)
+            ),
+        )
+
     # ---------- Internals ----------
 
     def _starting_balance(self) -> Decimal:
@@ -854,3 +909,30 @@ def _sum_or_none(values: Iterable[Decimal | None]) -> Decimal | None:
             return None
         total += value
     return total
+
+
+def _cents(
+    column: InstrumentedAttribute[Decimal] | InstrumentedAttribute[Decimal | None],
+) -> ColumnElement[int]:
+    """A stored EUR amount as whole cents, so SQL sums it exactly.
+
+    The amounts are text (DecimalString) and SQLite would sum them as floats; every fee and
+    realized result is rounded to the cent (paper_math.round_eur), so cents * 100 as REAL is
+    exact well past any virtual balance and rounds back to the same integer.
+    """
+    return func.round(column.cast(Float) * 100).cast(Integer)
+
+
+def _win_rate(winning: int, sells: int) -> Decimal | None:
+    # Without sells there is no rate at all; 0% would claim every sell lost.
+    if sells == 0:
+        return None
+    return (Decimal(winning * 100) / sells).quantize(WIN_RATE_STEP, rounding=ROUND_HALF_UP)
+
+
+def _sell_highlight(trade: Trade | None) -> SellHighlight | None:
+    if trade is None or trade.realized_pnl is None:
+        return None
+    return SellHighlight(
+        symbol=trade.symbol, realized_pnl=trade.realized_pnl, executed_at=trade.executed_at
+    )

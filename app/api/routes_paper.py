@@ -23,6 +23,7 @@ from app.schemas.paper import (
     ResetIn,
     TradeList,
     TradeOut,
+    TradeStats,
 )
 from app.services.paper_math import OrderRejected
 from app.services.paper_trading_service import (
@@ -285,6 +286,27 @@ async def get_equity(
         raise HTTPException(status_code=422, detail="from_ms mora biti manje ili jednako to_ms")
     snapshots = await service.equity_history(from_ms, to_ms)
     return EquityList(items=[EquityPoint.model_validate(s) for s in snapshots])
+
+
+@router.get(
+    "/stats",
+    response_model=TradeStats,
+    summary="Virtual trading statistics",
+    description=(
+        "Counts, fees, realized result, win rate and the best and worst sell of the trades "
+        "since the last reset; from_ms and to_ms limit the period by execution time. Without "
+        f"sells win_rate_percent, best_sell and worst_sell are null, never 0. {VIRTUAL_NOTE}"
+    ),
+    responses={
+        422: validation_or_error("A time is not an integer in range, or from_ms > to_ms."),
+    },
+)
+async def get_stats(
+    service: PaperService, from_ms: TimeMs = None, to_ms: TimeMs = None
+) -> TradeStats:
+    if from_ms is not None and to_ms is not None and from_ms > to_ms:
+        raise HTTPException(status_code=422, detail="from_ms mora biti manje ili jednako to_ms")
+    return await service.trade_stats(from_ms, to_ms)
 
 
 @router.post(

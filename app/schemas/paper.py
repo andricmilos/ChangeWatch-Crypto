@@ -289,3 +289,38 @@ class EquityPoint(BaseModel):
 
 class EquityList(VirtualModel):
     items: list[EquityPoint]
+
+
+class SellHighlight(BaseModel):
+    symbol: str = Field(description="Pair in Binance format.", examples=["BTCEUR"])
+    realized_pnl: Decimal = Field(
+        description="Proceeds minus the cost of the sold quantity, in EUR.", examples=["12.40"]
+    )
+    executed_at: datetime = Field(
+        description="When the sell was executed.", examples=["2026-12-13T10:15:00Z"]
+    )
+
+
+class MostTraded(BaseModel):
+    symbol: str = Field(description="Pair in Binance format.", examples=["BTCEUR"])
+    trades: int = Field(description="Executed trades of the pair.", examples=[7])
+
+
+class TradeStats(VirtualModel):
+    trades: int = Field(description="Executed trades.", examples=[12])
+    buys: int = Field(description="Executed buys.", examples=[7])
+    sells: int = Field(description="Executed sells.", examples=[5])
+    fees_eur: Decimal = Field(description="Fees paid, in EUR.", examples=["3.12"])
+    realized_pnl_eur: Decimal = Field(
+        description="Sum of the sells' realized results, in EUR.", examples=["41.80"]
+    )
+    win_rate_percent: Decimal | None = Field(
+        description="Sells with realized_pnl > 0 out of all sells, to 1 decimal; null without "
+        "sells (never 0).",
+        examples=["60.0"],
+    )
+    best_sell: SellHighlight | None = Field(description="Sell with the highest realized_pnl.")
+    worst_sell: SellHighlight | None = Field(description="Sell with the lowest realized_pnl.")
+    most_traded: MostTraded | None = Field(
+        description="Pair with the most trades; ties go to the first pair alphabetically."
+    )

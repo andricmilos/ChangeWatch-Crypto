@@ -14,12 +14,15 @@
 //   it would reserve, and paper_limit_order_updated keeps the list of open orders current;
 // - 25% / 50% / 75% / Max only fill the field (exactly, from the server's strings) and ask for
 //   a preview; the server still sizes and checks the order, and only "Potvrdi" executes it.
+// - the statistics row (dashboard only) loads GET /api/paper/stats again after
+//   paper_account_updated, at most once a second, since prices move the account constantly.
 
 const paperPanel = (() => {
   const TRADES_LIMIT = 50;
   const EQUITY_RELOAD_MS = 60000;
   // A trade arrives as paper_trade right after the order's own response; one reload covers both.
   const EQUITY_RELOAD_DELAY_MS = 500;
+  const STATS_MIN_INTERVAL_MS = 1000;
   const DAY_MS = 86400000;
   const EQUITY_PERIOD_MS = { "24h": DAY_MS, "7d": 7 * DAY_MS, all: null };
   const PRICE_SOURCE_LABELS = {
@@ -59,6 +62,7 @@ const paperPanel = (() => {
     disabled: byId("paper-disabled"),
     overview: byId("paper-overview"),
     overviewNote: byId("paper-overview-note"),
+    tradeStats: byId("paper-trade-stats"),
     pairPosition: byId("paper-pair-position"),
     pairActions: byId("paper-pair-actions"),
     form: byId("paper-form"),
@@ -135,6 +139,10 @@ const paperPanel = (() => {
     equityPeriod: "24h",
     equityRequestId: 0,
     equityReloadTimer: null,
+    statsRequestId: 0,
+    // While set, another stats load waits; statsDue says one was asked for meanwhile.
+    statsTimer: null,
+    statsDue: false,
     chart: null,
     series: null,
     connectedBefore: false,
@@ -963,6 +971,79 @@ const paperPanel = (() => {
     mergeTrades(result.body.items);
   }
 
+  // ---------- Statistics ----------
+
+  function formatWinRate(value) {
+    const formatted = formatNumber(value, 1, false, 1);
+    return formatted === MISSING ? MISSING : `${formatted}%`;
+  }
+
+  function sellText(label, sell) {
+    if (sell === null) return `${label}: ${MISSING}`;
+    const time = tradeTimeFormat.format(parseUtc(sell.executed_at));
+    return `${label}: ${displayName(sell.symbol)} ${formatEur(sell.realized_pnl, true)} (${time})`;
+  }
+
+  function renderStats(stats) {
+    const box = elements.tradeStats;
+    setCell(box, "trades", formatNumber(stats.trades, 0, false, 0));
+    setCell(box, "win_rate_percent", formatWinRate(stats.win_rate_percent));
+    setSigned(
+      box,
+      "realized_pnl_eur",
+      formatEur(stats.realized_pnl_eur, true),
+      stats.realized_pnl_eur,
+    );
+    setCell(box, "fees_eur", formatEur(stats.fees_eur));
+    const mostTraded = stats.most_traded
+      ? `${displayName(stats.most_traded.symbol)} (${stats.most_traded.trades})`
+      : MISSING;
+    const tooltips = {
+      trades: [
+        `Kupovine: ${stats.buys}`,
+        `Prodaje: ${stats.sells}`,
+        `Najviše naloga: ${mostTraded}`,
+      ].join("\n"),
+      sells: [
+        sellText("Najbolja prodaja", stats.best_sell),
+        sellText("Najgora prodaja", stats.worst_sell),
+      ].join("\n"),
+    };
+    for (const card of box.querySelectorAll("[data-tooltip]")) {
+      card.title = tooltips[card.dataset.tooltip];
+    }
+    box.hidden = false;
+  }
+
+  async function loadStats() {
+    const requestId = ++state.statsRequestId;
+    const result = await send("/api/paper/stats");
+    if (requestId !== state.statsRequestId) return;
+    if (result.error) {
+      console.warn("Could not load the virtual trading statistics", result.error);
+      return;
+    }
+    renderStats(result.body);
+  }
+
+  // Loads at once, then at most once per STATS_MIN_INTERVAL_MS; a request that comes in
+  // between is not lost but runs when the interval ends.
+  function scheduleStats() {
+    if (!elements.tradeStats) return;
+    if (state.statsTimer !== null) {
+      state.statsDue = true;
+      return;
+    }
+    loadStats();
+    state.statsTimer = setTimeout(() => {
+      state.statsTimer = null;
+      if (state.statsDue) {
+        state.statsDue = false;
+        scheduleStats();
+      }
+    }, STATS_MIN_INTERVAL_MS);
+  }
+
   // ---------- Equity chart ----------
 
   function createEquityChart() {
@@ -1125,6 +1206,7 @@ const paperPanel = (() => {
     loadTrades();
     loadLimitOrders();
     loadEquity();
+    scheduleStats();
   }
 
   function handleMessage(message) {
@@ -1132,6 +1214,7 @@ const paperPanel = (() => {
     switch (message.type) {
       case "paper_account_updated":
         applyAccount(message.data);
+        scheduleStats();
         break;
       case "paper_trade":
         dropPreviewOfChangedAccount();

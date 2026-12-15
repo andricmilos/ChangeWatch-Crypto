@@ -102,6 +102,10 @@ wallet and no real money. The account is shared by every visitor.
 
 - **Overview:** cash, value of the positions, total (equity) and the result since the start
   in EUR and %, green or red.
+- **Statistics:** a row of cards with the number of trades, the share of sells with a profit,
+  the realized result and the fees paid since the last reset; hovering shows buys/sells, the
+  most traded pair and the best and worst sell (`GET /api/paper/stats`, optional `from_ms`
+  and `to_ms`). A rate or sell that does not exist yet shows "—", never 0.
 - **Order form:** pair, "Kupi"/"Prodaj", an amount in EUR (fee included) or a quantity for a
   buy, a quantity or "Prodaj sve" for a sell. "Pregled" asks `POST /api/paper/preview` and shows
   the price and its source (ask for a buy, bid for a sell), quantity, fee and total; only
