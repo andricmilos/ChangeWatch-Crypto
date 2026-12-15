@@ -15,7 +15,9 @@ from app.api.rate_limit import export_limiter
 from app.config import Settings
 from app.database import Base, get_session
 from app.main import app
-from app.models import Candle, Note, PriceAlert
+from app.models import Candle, Note, PriceAlert, Trade, VirtualAccount
+from app.models.paper import ACCOUNT_ID
+from app.services.exchange_client import ms_to_datetime
 from app.services.market_data_service import MarketDataService
 
 MINUTE_MS = 60_000
@@ -341,3 +343,179 @@ def test_exports_are_rate_limited(client):
 
     assert response.status_code == 429
     assert int(response.headers["Retry-After"]) >= 1
+
+
+PAPER_HEADER = (
+    "time_utc,symbol,side,quantity,price,price_source,fee_eur,total_eur,realized_pnl_eur,"
+    "order_type\r\n"
+)
+
+
+def account() -> VirtualAccount:
+    return VirtualAccount(
+        id=ACCOUNT_ID, starting_balance=Decimal("10000.00"), cash_balance=Decimal("10000.00")
+    )
+
+
+def trade(
+    executed_at: datetime,
+    symbol: str = "BTCEUR",
+    side: str = "buy",
+    **fields,
+) -> Trade:
+    values = {
+        "account_id": ACCOUNT_ID,
+        "symbol": symbol,
+        "side": side,
+        "order_type": "market",
+        "quantity": Decimal("0.00345000"),
+        "price": Decimal("72310.00"),
+        "price_source": "ask",
+        "notional": Decimal("249.47"),
+        "fee": Decimal("0.25"),
+        "cash_change": Decimal("-249.72"),
+        "cash_after": Decimal("9750.28"),
+        "executed_at": executed_at,
+    }
+    return Trade(**(values | fields))
+
+
+def paper_csv(client, **params):
+    return client.get("/api/export/paper-trades.csv", params=params)
+
+
+async def test_paper_trades_have_exact_columns_order_and_decimals(client, session_factory):
+    await add(
+        session_factory,
+        account(),
+        # Added out of order: the export is sorted by execution time.
+        trade(
+            datetime(2026, 10, 28, 12, 5, 0, 123456, tzinfo=UTC),
+            side="sell",
+            order_type="limit",
+            quantity=Decimal("0.00100000"),
+            price=Decimal("75000.12345678"),
+            price_source="limit",
+            notional=Decimal("75.00"),
+            fee=Decimal("0.07"),
+            cash_change=Decimal("74.93"),
+            realized_pnl=Decimal("2.60"),
+            cash_after=Decimal("9825.21"),
+        ),
+        trade(datetime(2026, 10, 28, 12, 0, tzinfo=UTC)),
+    )
+
+    response = paper_csv(client)
+
+    assert response.status_code == 200
+    assert response.headers["content-type"] == "text/csv; charset=utf-8"
+    assert response.headers["content-disposition"] == (
+        'attachment; filename="changewatch_virtuelno_2026-10-28.csv"'
+    )
+    assert response.text.startswith(PAPER_HEADER)
+    assert rows(response) == [
+        [
+            "time_utc",
+            "symbol",
+            "side",
+            "quantity",
+            "price",
+            "price_source",
+            "fee_eur",
+            "total_eur",
+            "realized_pnl_eur",
+            "order_type",
+        ],
+        [
+            "2026-10-28T12:00:00Z",
+            "BTCEUR",
+            "buy",
+            "0.00345000",
+            "72310.00",
+            "ask",
+            "0.25",
+            "249.72",
+            "",
+            "market",
+        ],
+        [
+            "2026-10-28T12:05:00.123456Z",
+            "BTCEUR",
+            "sell",
+            "0.00100000",
+            "75000.12345678",
+            "limit",
+            "0.07",
+            "74.93",
+            "2.60",
+            "limit",
+        ],
+    ]
+
+
+async def test_paper_trade_decimals_are_never_rounded_or_exponents(client, session_factory):
+    await add(
+        session_factory,
+        account(),
+        trade(
+            datetime(2026, 10, 28, 12, 0, tzinfo=UTC),
+            quantity=Decimal("0.00000001"),
+            price=Decimal("123456789.12345678"),
+            fee=Decimal("0E-8"),
+            cash_change=Decimal("-1E+2"),
+        ),
+    )
+
+    [_, row] = rows(paper_csv(client))
+
+    assert row[3:5] == ["0.00000001", "123456789.12345678"]
+    assert row[6:8] == ["0.00000000", "100"]
+
+
+async def test_paper_trades_filter_by_inclusive_period_and_pair(client, session_factory):
+    start = ms_to_datetime(START_MS)
+    await add(
+        session_factory,
+        account(),
+        trade(ms_to_datetime(START_MS - 1)),
+        trade(start, price=Decimal("1.00")),
+        trade(start, symbol="ETHEUR", price=Decimal("2.00")),
+        trade(ms_to_datetime(START_MS + MINUTE_MS), price=Decimal("3.00")),
+        trade(ms_to_datetime(START_MS + MINUTE_MS + 1)),
+    )
+
+    in_period = rows(paper_csv(client, from_ms=START_MS, to_ms=START_MS + MINUTE_MS))
+    btc_only = rows(
+        paper_csv(client, from_ms=START_MS, to_ms=START_MS + MINUTE_MS, symbol="btc-eur")
+    )
+    from_only = rows(paper_csv(client, from_ms=START_MS + MINUTE_MS))
+
+    assert [row[4] for row in in_period[1:]] == ["1.00", "2.00", "3.00"]
+    assert [(row[1], row[4]) for row in btc_only[1:]] == [("BTCEUR", "1.00"), ("BTCEUR", "3.00")]
+    assert len(from_only) == 3
+
+
+def test_empty_paper_trades_export_is_only_the_header(client):
+    response = paper_csv(client, symbol="ETHEUR")
+
+    assert response.status_code == 200
+    assert response.text == PAPER_HEADER
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        {"from_ms": START_MS + 1, "to_ms": START_MS},
+        {"from_ms": -1},
+        {"to_ms": "abc"},
+        {"symbol": "DOGEEUR"},
+    ],
+)
+def test_invalid_paper_trade_requests_are_422(client, params):
+    assert paper_csv(client, **params).status_code == 422
+
+
+def test_paper_trades_period_error_has_clear_message(client):
+    response = paper_csv(client, from_ms=START_MS + 1, to_ms=START_MS)
+
+    assert response.json()["detail"] == "from_ms mora biti manje ili jednako to_ms"

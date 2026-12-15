@@ -91,6 +91,8 @@ const paperPanel = (() => {
     trades: byId("paper-trades"),
     tradesBody: byId("paper-trades-body"),
     tradesEmpty: byId("paper-trades-empty"),
+    tradesExport: byId("paper-trades-export"),
+    tradesExportError: byId("paper-trades-export-error"),
     limitOrders: byId("paper-limit-orders"),
     limitEmpty: byId("paper-limit-empty"),
     limitTable: byId("paper-limit-table"),
@@ -1103,6 +1105,18 @@ const paperPanel = (() => {
     });
   }
 
+  // The whole history since the last reset, not only the 50 trades in the table.
+  function setUpTradesExport() {
+    if (!elements.tradesExport) return;
+    elements.tradesExport.addEventListener("click", () =>
+      csvExport.download(
+        "/api/export/paper-trades.csv",
+        elements.tradesExport,
+        elements.tradesExportError,
+      ),
+    );
+  }
+
   // ---------- Public ----------
 
   function loadAll() {
@@ -1155,6 +1169,7 @@ const paperPanel = (() => {
     setUpForm();
     setUpEquity();
     setUpReset();
+    setUpTradesExport();
     loadAll();
   }
 

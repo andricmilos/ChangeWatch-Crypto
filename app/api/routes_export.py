@@ -13,7 +13,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.dependencies import get_market_service
 from app.api.rate_limit import export_limiter
 from app.database import get_session
-from app.models import Candle, Note, PriceAlert
+from app.models import Candle, Note, PriceAlert, Trade
+from app.models.paper import ACCOUNT_ID
 from app.schemas.error import RATE_LIMITED, validation_or_error
 from app.services.candle_service import STORED_INTERVAL
 from app.services.exchange_client import ms_to_datetime
@@ -44,6 +45,18 @@ ALERT_COLUMNS = (
     "created_at",
     "triggered_at",
     "triggered_price",
+)
+PAPER_TRADE_COLUMNS = (
+    "time_utc",
+    "symbol",
+    "side",
+    "quantity",
+    "price",
+    "price_source",
+    "fee_eur",
+    "total_eur",
+    "realized_pnl_eur",
+    "order_type",
 )
 
 TimeMs = Annotated[int, Query(ge=0, le=MAX_TIME_MS, description="UTC milliseconds, inclusive.")]
@@ -169,6 +182,22 @@ def alert_row(alert: PriceAlert) -> list[str]:
     ]
 
 
+def paper_trade_row(trade: Trade) -> list[str]:
+    return [
+        iso_utc(trade.executed_at),
+        trade.symbol,
+        trade.side,
+        decimal_text(trade.quantity),
+        decimal_text(trade.price),
+        trade.price_source,
+        decimal_text(trade.fee),
+        # What the trade moved in cash: paid for a buy, received for a sell, fee included.
+        decimal_text(abs(trade.cash_change)),
+        decimal_text(trade.realized_pnl),
+        trade.order_type,
+    ]
+
+
 @router.get(
     "/candles.csv",
     response_class=StreamingResponse,
@@ -273,3 +302,46 @@ async def export_alerts(session: Session) -> StreamingResponse:
     query = select(PriceAlert).order_by(PriceAlert.id)
     filename = f"changewatch_alerts_{today_utc()}.csv"
     return csv_response(session, query, ALERT_COLUMNS, alert_row, filename)
+
+
+@router.get(
+    "/paper-trades.csv",
+    response_class=StreamingResponse,
+    summary="Export virtual trades as CSV",
+    description=(
+        "Virtual trades since the last reset (made-up EUR, never sent to the exchange), oldest "
+        "first; symbol, from_ms and to_ms are optional filters on the execution time "
+        f"(inclusive). Columns: {', '.join(PAPER_TRADE_COLUMNS)}. total_eur is the cash paid "
+        "for a buy or received for a sell, fee included; realized_pnl_eur is empty for a buy. "
+        f"Amounts are exact decimal strings. {RATE_LIMIT_NOTE}"
+    ),
+    responses={
+        200: CSV_FILE,
+        422: validation_or_error(f"Unsupported symbol, a time out of range, {RANGE_ERRORS}."),
+        429: RATE_LIMITED,
+    },
+)
+async def export_paper_trades(
+    session: Session,
+    service: MarketService,
+    symbol: str | None = None,
+    from_ms: OptionalTimeMs = None,
+    to_ms: OptionalTimeMs = None,
+) -> StreamingResponse:
+    normalized = (
+        None if symbol is None else check_symbol(symbol, service.settings.supported_symbols)
+    )
+    check_range(from_ms, to_ms)
+
+    query = select(Trade).where(Trade.account_id == ACCOUNT_ID)
+    if normalized is not None:
+        query = query.where(Trade.symbol == normalized)
+    if from_ms is not None:
+        query = query.where(Trade.executed_at >= ms_to_datetime(from_ms))
+    if to_ms is not None:
+        query = query.where(Trade.executed_at <= ms_to_datetime(to_ms))
+    # id breaks ties: two trades in the same microsecond keep the order they were made in.
+    query = query.order_by(Trade.executed_at, Trade.id)
+    await check_row_count(session, query)
+    filename = f"changewatch_virtuelno_{today_utc()}.csv"
+    return csv_response(session, query, PAPER_TRADE_COLUMNS, paper_trade_row, filename)

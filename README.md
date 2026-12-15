@@ -121,7 +121,10 @@ wallet and no real money. The account is shared by every visitor.
 - **Positions:** quantity, average price (buy fees included), current price, value and the
   unrealized result in EUR and %; a position whose price is not live is greyed out.
 - **Trade history:** the last 50 trades with time, side, quantity, price, fee and the total
-  change of cash.
+  change of cash. "Preuzmi CSV" downloads every trade since the last reset as
+  `changewatch_virtuelno_YYYY-MM-DD.csv` (`GET /api/export/paper-trades.csv`, optional
+  `symbol`, `from_ms` and `to_ms`). **These are virtual trades with made-up euros, not real
+  ones**: the file is a practice log, not a statement of any real account or a tax record.
 - **Account value chart:** equity snapshots (every 5 minutes and after each order) for 24h, 7d
   or everything.
 - **"Vrati na početak"** resets the account to `PAPER_STARTING_BALANCE` after a confirmation

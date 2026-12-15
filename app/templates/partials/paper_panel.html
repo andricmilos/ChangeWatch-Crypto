@@ -166,7 +166,11 @@
     </table>
   </div>
 
-  <h3>Istorija trgovanja <span class="note-muted">(poslednjih 50)</span></h3>
+  <div class="export-header">
+    <h3>Istorija trgovanja <span class="note-muted">(poslednjih 50)</span></h3>
+    <button type="button" id="paper-trades-export" class="note-button">Preuzmi CSV</button>
+  </div>
+  <p id="paper-trades-export-error" class="note-error" role="alert" hidden></p>
   <p id="paper-trades-empty" class="note-muted">Još nema trgovina.</p>
   <div class="table-wrap paper-trades-wrap">
     <table class="markets paper-table" id="paper-trades" hidden>
