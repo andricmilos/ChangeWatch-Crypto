@@ -2020,7 +2020,9 @@ button.tag-chip[aria-pressed="true"] {
 .paper-field[hidden],
 .paper-reservation[hidden],
 .paper-limit-orders[hidden],
-.paper-position-empty[hidden] {
+.paper-position-empty[hidden],
+.paper-exits-form[hidden],
+.paper-exits-open[hidden] {
   display: none;
 }
 
@@ -2165,8 +2167,29 @@ button.tag-chip[aria-pressed="true"] {
   border-left: 3px solid var(--yellow);
 }
 
-.paper-limit-orders .note-button {
+.paper-limit-orders .note-button,
+.paper-exit-button {
   padding: 2px 8px;
+}
+
+.paper-exits-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-width: 420px;
+  margin: 12px 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.paper-exits-form h4,
+.paper-exits-form p {
+  margin: 0;
+}
+
+.paper-exits-open {
+  margin-top: 8px;
 }
 
 .paper-percent {

@@ -708,6 +708,8 @@ loadSort();
 renderSortHeaders();
 pairMetaPanel.init({ rows, displaySymbol, onFilterChange: applyFilter });
 overviewSparklines.init(cards);
+// SL/TP of the selected pair's position are drawn on the chart.
+paperPanel.onAccount((account) => chartPanel.setExitLevels(account.positions));
 paperPanel.init();
 loadWatchlist();
 loadMarketMeta();

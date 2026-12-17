@@ -38,6 +38,7 @@ from app.schemas.paper import (
     MarketOrderResult,
     MostTraded,
     OrderPreview,
+    OrderType,
     PaperConfig,
     PositionView,
     PriceSource,
@@ -67,6 +68,8 @@ MAX_OPEN_LIMIT_ORDERS = 20
 TOO_MANY_LIMIT_ORDERS = f"Najviše {MAX_OPEN_LIMIT_ORDERS} otvorenih limit naloga"
 LIMIT_ORDER_NOT_FOUND = "Limit nalog ne postoji"
 LIMIT_ORDER_NOT_OPEN = "Limit nalog više nije otvoren"
+STOP_LOSS_NOT_BELOW = "Stop-loss mora biti ispod trenutne cene ({price})"
+TAKE_PROFIT_NOT_ABOVE = "Take-profit mora biti iznad trenutne cene ({price})"
 # Limit price decimals while the pair's metadata is not loaded yet (SPEC 17.4).
 DEFAULT_PRICE_DECIMALS = 8
 
@@ -102,6 +105,25 @@ class Quote:
     @property
     def realized_pnl(self) -> Decimal | None:
         return self.fill.realized_pnl if isinstance(self.fill, SellFill) else None
+
+
+@dataclass(frozen=True)
+class ExitLevels:
+    """A position's stop-loss and take-profit (SPEC 17.9a); either may be None."""
+
+    stop_loss: Decimal | None
+    take_profit: Decimal | None
+
+    def triggered(self, price: Decimal) -> OrderType | None:
+        """Which level the sell price has reached, if any; the stop-loss is checked first."""
+        if self.stop_loss is not None and price <= self.stop_loss:
+            return "stop_loss"
+        if self.take_profit is not None and price >= self.take_profit:
+            return "take_profit"
+        return None
+
+    def price_of(self, kind: OrderType) -> Decimal | None:
+        return self.stop_loss if kind == "stop_loss" else self.take_profit
 
 
 @dataclass(frozen=True)
@@ -142,6 +164,8 @@ class PaperTradingService:
         # symbol -> open limit orders, oldest first; kept in memory so a tick never has to
         # read the database (like alerts).
         self._open_orders: dict[str, list[LimitOrder]] = {}
+        # symbol -> exit levels of the positions that have any, for the same reason.
+        self._exits: dict[str, ExitLevels] = {}
         self._valuation_due = asyncio.Event()
         self._tasks: list[asyncio.Task[None]] = []
 
@@ -162,7 +186,9 @@ class PaperTradingService:
         limit orders."""
         async with self.session_factory() as session, session.begin():
             await self._load_account(session)
-            self._held = {p.symbol for p in await self._load_positions(session)}
+            positions = await self._load_positions(session)
+            self._held = {p.symbol for p in positions}
+            self._exits = _exit_map(positions)
             query = (
                 select(LimitOrder)
                 .where(LimitOrder.account_id == ACCOUNT_ID, LimitOrder.status == "open")
@@ -174,6 +200,9 @@ class PaperTradingService:
 
     def open_limit_orders(self, symbol: str) -> list[LimitOrder]:
         return list(self._open_orders.get(symbol, []))
+
+    def exit_levels(self, symbol: str) -> ExitLevels | None:
+        return self._exits.get(symbol)
 
     # ---------- Background tasks ----------
 
@@ -297,7 +326,7 @@ class PaperTradingService:
                     # In the same transaction: the trade and its snapshot are stored together.
                     await self._add_snapshot(session, view)
                 result = MarketOrderResult(trade=TradeOut.model_validate(trade), account=view)
-            self._held = {p.symbol for p in view.positions}
+            self._remember_positions(view)
             await self._broadcast("paper_trade", result.trade)
             await self._broadcast("paper_account_updated", result.account)
         logger.info(
@@ -337,6 +366,7 @@ class PaperTradingService:
                 view = await self._account_view(session)
             self._held = set()
             self._open_orders = {}
+            self._exits = {}
             await self._broadcast("paper_reset", view)
             await self._broadcast("paper_account_updated", view)
         logger.info("Virtual account reset to %s EUR", view.starting_balance)
@@ -464,7 +494,7 @@ class PaperTradingService:
                         fill=_limit_fill(stored, position),
                     )
                     trade = await self._apply(
-                        session, quote, account, position, limit_order_id=stored.id
+                        session, quote, account, position, "limit", limit_order_id=stored.id
                     )
                     stored.trade_id = trade.id
                     view = await self._account_view(session)
@@ -474,7 +504,7 @@ class PaperTradingService:
                     trade=TradeOut.model_validate(trade),
                     account=view,
                 )
-            self._held = {p.symbol for p in view.positions}
+            self._remember_positions(view)
             await self._broadcast("paper_limit_order_updated", result.order)
             await self._broadcast("paper_trade", result.trade)
             await self._broadcast("paper_account_updated", result.account)
@@ -520,15 +550,15 @@ class PaperTradingService:
             status="open",
         )
 
-    def _check_price_decimals(self, symbol: str, limit_price: Decimal) -> None:
+    def _check_price_decimals(self, symbol: str, price: Decimal, label: str = "Limit cena") -> None:
         decimals = None
         if self.precision_service is not None:
             decimals = self.precision_service.price_decimals(symbol)
         if decimals is None:
             decimals = DEFAULT_PRICE_DECIMALS
-        exponent = limit_price.normalize().as_tuple().exponent
+        exponent = price.normalize().as_tuple().exponent
         if isinstance(exponent, int) and -exponent > decimals:
-            raise OrderRejected(422, f"Limit cena može imati najviše {decimals} decimala")
+            raise OrderRejected(422, f"{label} može imati najviše {decimals} decimala")
 
     def _forget(self, symbol: str, order_id: int) -> None:
         orders = self._open_orders.get(symbol, [])
@@ -546,6 +576,155 @@ class PaperTradingService:
         query = query.order_by(LimitOrder.id.desc()).limit(limit)
         async with self.session_factory() as session:
             return list(await session.scalars(query))
+
+    # ---------- Stop-loss and take-profit ----------
+
+    async def set_exits(
+        self, symbol: str, stop_loss: Decimal | None, take_profit: Decimal | None
+    ) -> PositionView:
+        """Replaces both exit levels of a position; None removes a level (SPEC 17.9a)."""
+        self._require_enabled()
+        async with self._lock:
+            async with self.session_factory() as session, session.begin():
+                self._require_supported(symbol)
+                position = await self._load_position(session, symbol)
+                if position is None:
+                    raise OrderRejected(404, f"Nema otvorene pozicije za {symbol}")
+                for level, label in ((stop_loss, "Stop-loss"), (take_profit, "Take-profit")):
+                    if level is not None:
+                        self._check_price_decimals(symbol, level, label)
+                if stop_loss is not None or take_profit is not None:
+                    # Checked against the live sell price, the one that will trigger it.
+                    _, price = self._execution_price(symbol, "sell")
+                    # "42817.75000000" reads as "42817.75" in the message.
+                    shown = f"{price.normalize():f}"
+                    if stop_loss is not None and stop_loss >= price:
+                        raise OrderRejected(422, STOP_LOSS_NOT_BELOW.format(price=shown))
+                    if take_profit is not None and take_profit <= price:
+                        raise OrderRejected(422, TAKE_PROFIT_NOT_ABOVE.format(price=shown))
+                position.stop_loss_price = stop_loss
+                position.take_profit_price = take_profit
+                await session.flush()
+                view = await self._account_view(session)
+            self._remember_positions(view)
+            await self._broadcast("paper_account_updated", view)
+        logger.info(
+            "Virtual exit levels of %s: stop-loss %s, take-profit %s",
+            symbol,
+            stop_loss,
+            take_profit,
+        )
+        return next(p for p in view.positions if p.symbol == symbol)
+
+    async def handle_exit_event(self, event: MarketEvent) -> None:
+        """MarketDataService subscriber ("keep_all", like limit orders): sells the whole
+        position when the ticker's sell price reaches its stop-loss or take-profit."""
+        if event["type"] != "ticker" or not self.settings.paper_trading_enabled:
+            return
+        ticker: MarketTicker = event["data"]
+        levels = self._exits.get(ticker.symbol)
+        if levels is None:
+            return
+        # A stale price never triggers an exit, as it never fills a limit order.
+        if self.market_service.freshness(ticker.symbol) != "live":
+            return
+        _, price = pick_price(ticker, buying=False)
+        kind = levels.triggered(price)
+        if kind is not None:
+            await self.trigger_exit(ticker.symbol, kind)
+
+    async def trigger_exit(self, symbol: str, kind: OrderType) -> MarketOrderResult | None:
+        """Sells the whole position for its exit level, exactly once; None if the level is
+        no longer set (already executed, changed or removed)."""
+        levels = self._exits.get(symbol)
+        level = None if levels is None else levels.price_of(kind)
+        if levels is None or level is None:
+            return None
+        # Out of memory first, so the next tick does not trigger it again.
+        del self._exits[symbol]
+        try:
+            return await self._exit(symbol, kind, level)
+        except Exception:
+            # The transaction was rolled back, so the levels are still stored; the next tick
+            # tries again.
+            self._exits.setdefault(symbol, levels)
+            raise
+
+    async def _exit(self, symbol: str, kind: OrderType, level: Decimal) -> MarketOrderResult | None:
+        column = Position.stop_loss_price if kind == "stop_loss" else Position.take_profit_price
+        async with self._lock:
+            async with self.session_factory() as session:
+                async with session.begin():
+                    # The database decides: only one UPDATE can still see the same level, and a
+                    # level the user changed meanwhile is not executed.
+                    claimed = cast(
+                        CursorResult[Any],
+                        await session.execute(
+                            update(Position)
+                            .where(
+                                Position.account_id == ACCOUNT_ID,
+                                Position.symbol == symbol,
+                                column == level,
+                            )
+                            .values(stop_loss_price=None, take_profit_price=None)
+                        ),
+                    )
+                    if claimed.rowcount == 0:
+                        return None
+                    account = await self._load_account(session)
+                    position = await self._load_position(session, symbol)
+                    # Their quantity is part of "everything", so they give way first.
+                    cancelled = await self._cancel_sell_limit_orders(
+                        session, symbol, account, position
+                    )
+                    request = OrderRequest(symbol=symbol, side="sell", all=True)
+                    quote = self._quote(request, account, position)
+                    trade = await self._apply(session, quote, account, position, kind)
+                    view = await self._account_view(session)
+                    await self._add_snapshot(session, view)
+                result = MarketOrderResult(trade=TradeOut.model_validate(trade), account=view)
+                cancelled_out = [LimitOrderOut.model_validate(order) for order in cancelled]
+            for order in cancelled:
+                self._forget(order.symbol, order.id)
+            self._remember_positions(view)
+            for order_out in cancelled_out:
+                await self._broadcast("paper_limit_order_updated", order_out)
+            await self._broadcast("paper_trade", result.trade)
+            await self._broadcast("paper_account_updated", result.account)
+        logger.info(
+            "Virtual %s of %s at %s: sold %s at %s",
+            kind,
+            symbol,
+            level,
+            trade.quantity,
+            trade.price,
+        )
+        return result
+
+    async def _cancel_sell_limit_orders(
+        self,
+        session: AsyncSession,
+        symbol: str,
+        account: VirtualAccount,
+        position: Position | None,
+    ) -> list[LimitOrder]:
+        """Cancels the pair's open sell limit orders and frees their quantity."""
+        orders = list(
+            await session.scalars(
+                select(LimitOrder).where(
+                    LimitOrder.account_id == ACCOUNT_ID,
+                    LimitOrder.symbol == symbol,
+                    LimitOrder.side == "sell",
+                    LimitOrder.status == "open",
+                )
+            )
+        )
+        for order in orders:
+            _release(order, account, position)
+            order.status = "cancelled"
+            order.cancelled_at = datetime.now(UTC)
+        await session.flush()
+        return orders
 
     # ---------- Reads ----------
 
@@ -717,6 +896,7 @@ class PaperTradingService:
         quote: Quote,
         account: VirtualAccount,
         position: Position | None,
+        order_type: OrderType = "market",
         limit_order_id: int | None = None,
     ) -> Trade:
         fill = quote.fill
@@ -746,7 +926,7 @@ class PaperTradingService:
             account_id=ACCOUNT_ID,
             symbol=symbol,
             side=quote.request.side,
-            order_type="market" if limit_order_id is None else "limit",
+            order_type=order_type,
             limit_order_id=limit_order_id,
             quantity=fill.quantity,
             price=quote.price,
@@ -802,6 +982,8 @@ class PaperTradingService:
             reserved_quantity=position.reserved_quantity,
             avg_price=paper_math.average_price(position.cost_basis, position.quantity),
             cost_basis=position.cost_basis,
+            stop_loss_price=position.stop_loss_price,
+            take_profit_price=position.take_profit_price,
             price=price,
             price_source=price_source,
             market_value=value,
@@ -854,6 +1036,11 @@ class PaperTradingService:
         await session.flush()
         return snapshot
 
+    def _remember_positions(self, view: AccountView) -> None:
+        """Refreshes the in-memory pairs and exit levels after a committed change."""
+        self._held = {p.symbol for p in view.positions}
+        self._exits = _exit_map(view.positions)
+
     async def _broadcast(self, message_type: str, data: BaseModel) -> None:
         # Only after the commit, so a browser never sees a change that was rolled back.
         if self.manager is not None:
@@ -899,6 +1086,15 @@ def _limit_fill(order: LimitOrder, position: Position | None) -> BuyFill | SellF
         cost_sold=cost_sold,
         realized_pnl=proceeds - cost_sold,
     )
+
+
+def _exit_map(positions: Iterable[Position | PositionView]) -> dict[str, ExitLevels]:
+    """symbol -> exit levels, for the positions that have at least one."""
+    return {
+        p.symbol: ExitLevels(p.stop_loss_price, p.take_profit_price)
+        for p in positions
+        if p.stop_loss_price is not None or p.take_profit_price is not None
+    }
 
 
 def _sum_or_none(values: Iterable[Decimal | None]) -> Decimal | None:

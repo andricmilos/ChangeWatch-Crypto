@@ -2,7 +2,7 @@ from collections.abc import AsyncIterator
 from decimal import Decimal
 from pathlib import Path
 
-from sqlalchemy import String, TypeDecorator, event
+from sqlalchemy import Connection, String, TypeDecorator, event, inspect, text
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -72,6 +72,29 @@ async def init_db() -> None:
 
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(add_missing_columns)
+
+
+def add_missing_columns(connection: Connection) -> None:
+    """Adds model columns that an existing table lacks, since create_all never alters a table.
+
+    Only nullable columns can be added this way (SQLite needs a default for NOT NULL); a
+    missing NOT NULL column stops startup instead of failing on the first query.
+    """
+    inspector = inspect(connection)
+    for table in Base.metadata.sorted_tables:
+        if not inspector.has_table(table.name):
+            continue
+        existing = {column["name"] for column in inspector.get_columns(table.name)}
+        for column in table.columns:
+            if column.name in existing:
+                continue
+            if not column.nullable:
+                raise RuntimeError(f"Column {table.name}.{column.name} is missing and NOT NULL")
+            column_type = column.type.compile(dialect=connection.dialect)
+            connection.execute(
+                text(f'ALTER TABLE "{table.name}" ADD COLUMN "{column.name}" {column_type}')
+            )
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:

@@ -124,6 +124,17 @@ wallet and no real money. The account is shared by every visitor.
   (a stale price never fills one), are filled exactly once, and survive a restart.
 - **Positions:** quantity, average price (buy fees included), current price, value and the
   unrealized result in EUR and %; a position whose price is not live is greyed out.
+- **Stop-loss and take-profit:** the "SL" and "TP" columns of a position (on the pair page
+  "Izmeni SL/TP") open a small form that shows how far each level is from the current bid in
+  %. When the bid falls to the stop-loss or rises to the take-profit, the server cancels the
+  pair's open sell limit orders and sells the whole position at the bid, exactly once; the
+  trade is marked "Prodaja (Stop-loss)" / "Prodaja (Take-profit)" and a toast says
+  "Stop-loss izvršen: BTC/EUR". It is a market sell, so after a jump past the level it fills
+  at the bid of that moment, which can be worse than the level. A stale price never triggers
+  it, and the levels go away with the position: a new buy of the pair starts without them
+  (`PUT /api/paper/positions/{symbol}/exits` with `{"stop_loss", "take_profit"}`, null
+  removes a level). On the pair's chart they are dashed horizontal lines, hidden with the
+  "Trgovanje" toggle.
 - **Trade history:** the last 50 trades with time, side, quantity, price, fee and the total
   change of cash. "Preuzmi CSV" downloads every trade since the last reset as
   `changewatch_virtuelno_YYYY-MM-DD.csv` (`GET /api/export/paper-trades.csv`, optional
@@ -163,7 +174,8 @@ EventBus ── one bounded queue + one worker task per subscriber
       ├─► [keep_all queue] ─► worker ─► candle_storage     (database)
       ├─► [keep_all queue] ─► worker ─► alerts             (price alerts)
       ├─► [latest   queue] ─► worker ─► paper_valuation    (virtual account value)
-      └─► [keep_all queue] ─► worker ─► paper_limit_orders (virtual limit orders)
+      ├─► [keep_all queue] ─► worker ─► paper_limit_orders (virtual limit orders)
+      └─► [keep_all queue] ─► worker ─► paper_exits        (virtual stop-loss/take-profit)
 ```
 
 (*) Except when a `keep_all` queue is full, see below. Order books take their own path
@@ -177,8 +189,8 @@ in the browser. What happens when a subscriber falls behind depends on its queue
   connection gets the current price instead of a backlog of old ones. Closed candles have
   their own key and are never replaced by the next candle. If the queue is full of different
   pairs, the oldest waiting event is dropped.
-- **`keep_all`** (database, alerts, limit orders): every event is kept, in order, so even a
-  short price spike reaches an alert or limit order. When the queue is full, `publish` waits
+- **`keep_all`** (database, alerts, limit orders, stop-loss/take-profit): every event is
+  kept, in order, so even a short price spike reaches an alert, limit order or exit level. When the queue is full, `publish` waits
   up to 1 s for room (backpressure); if there is still none, the event is dropped, counted as
   `dropped` and logged as an error.
 

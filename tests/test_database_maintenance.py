@@ -18,7 +18,7 @@ from sqlalchemy.pool import StaticPool
 
 import app.main as main_module
 from app.config import Settings
-from app.database import Base, enable_sqlite_pragmas
+from app.database import Base, add_missing_columns, enable_sqlite_pragmas
 from app.models import Candle, PriceAlert, WatchlistItem
 from app.services.alert_service import AlertService
 from app.services.candle_service import CandleService
@@ -88,6 +88,23 @@ async def test_in_memory_database_works_without_wal():
 
 
 # ---------- Candle cleanup ----------
+
+
+async def test_columns_added_to_a_model_later_are_added_to_an_existing_table(tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'old.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+        # A database from before stop-loss and take-profit existed.
+        await conn.execute(text("ALTER TABLE paper_positions DROP COLUMN stop_loss_price"))
+        await conn.execute(text("ALTER TABLE paper_positions DROP COLUMN take_profit_price"))
+
+        await conn.run_sync(add_missing_columns)
+        # Running it again changes nothing.
+        await conn.run_sync(add_missing_columns)
+
+        columns = await conn.execute(text("SELECT name FROM pragma_table_info('paper_positions')"))
+        assert {"stop_loss_price", "take_profit_price"} <= set(columns.scalars())
+    await engine.dispose()
 
 
 async def test_cleanup_deletes_only_candles_older_than_retention(session_factory):

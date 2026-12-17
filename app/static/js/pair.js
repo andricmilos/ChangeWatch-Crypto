@@ -266,6 +266,8 @@
     displaySymbol: () => display,
     onFilterChange: () => {},
   });
+  // SL/TP of the selected pair's position are drawn on the chart.
+  paperPanel.onAccount((account) => chartPanel.setExitLevels(account.positions));
   paperPanel.init();
   document.addEventListener("keydown", handleShortcut);
 

@@ -11,6 +11,7 @@ from app.schemas.paper import (
     AccountView,
     EquityList,
     EquityPoint,
+    ExitsIn,
     LimitOrderIn,
     LimitOrderList,
     LimitOrderOut,
@@ -20,6 +21,7 @@ from app.schemas.paper import (
     OrderPreview,
     PaperConfig,
     PositionList,
+    PositionView,
     ResetIn,
     TradeList,
     TradeOut,
@@ -135,6 +137,41 @@ async def get_account(service: PaperService) -> AccountView:
 )
 async def get_positions(service: PaperService) -> PositionList:
     return PositionList(items=await service.positions())
+
+
+@router.put(
+    "/positions/{symbol}/exits",
+    response_model=PositionView,
+    dependencies=WriteGuards,
+    summary="Set a virtual position's stop-loss and take-profit",
+    description=(
+        'Replaces both levels: {"stop_loss": ..., "take_profit": ...}; null or a missing key '
+        "removes that level. stop_loss must be below and take_profit above the current bid "
+        "(last when the pair has no bid/ask). When the bid falls to the stop-loss or rises to "
+        "the take-profit, the open sell limit orders of the pair are cancelled and the whole "
+        "position is sold at the bid, once; the trade has order_type stop_loss or take_profit. "
+        "A stale price never triggers it. The levels go away with the position. Every browser "
+        f"receives paper_account_updated. {VIRTUAL_NOTE}"
+    ),
+    responses={
+        403: TRADING_FORBIDDEN,
+        404: error_response(
+            "Unsupported pair, or no open position of it.", "Nema otvorene pozicije za BTCEUR"
+        ),
+        422: validation_or_error(
+            "A level <= 0 or with more decimals than the pair's prices, a stop-loss not below "
+            "or a take-profit not above the current bid."
+        ),
+        429: RATE_LIMITED,
+        503: error_response(
+            "The pair's price is not live, so the levels cannot be checked.",
+            "Podaci za BTCEUR nisu sveži – nalog nije izvršen",
+        ),
+    },
+)
+async def set_position_exits(symbol: str, payload: ExitsIn, service: PaperService) -> PositionView:
+    normalized = normalize_symbol(symbol, service.settings.supported_symbols)
+    return await run(service.set_exits(normalized, payload.stop_loss, payload.take_profit))
 
 
 @router.post(

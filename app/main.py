@@ -144,6 +144,8 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     service.subscribe(
         paper_service.handle_limit_event, name="paper_limit_orders", policy="keep_all"
     )
+    # "keep_all" too: a stop-loss must not miss the tick that crossed its level.
+    service.subscribe(paper_service.handle_exit_event, name="paper_exits", policy="keep_all")
     paper_service.start()
     # In the background: startup must not wait for Binance, and the decimals are optional.
     precision_task = asyncio.create_task(precision_service.run())

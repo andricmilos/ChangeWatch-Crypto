@@ -1,5 +1,33 @@
 {# Virtual trading. The dashboard shows the whole account; the pair page (paper_pair set) shows
    only that pair's position and the order form for it. paper.js fills everything in. #}
+{# Stop-loss and take-profit of one position (SPEC 17.9a); one form, opened from the position. #}
+{% macro exits_form() %}
+  <form id="paper-exits-form" class="paper-exits-form" novalidate hidden>
+    <h4 id="paper-exits-title">Stop-loss i take-profit – VIRTUELNO</h4>
+    <p class="paper-available note-muted">Kad kupovna cena (bid) dostigne nivo, cela pozicija se
+      prodaje tržišno, a otvoreni limit nalozi prodaje tog para se prvo otkazuju. Prazno polje
+      uklanja nivo.</p>
+    <p id="paper-exits-price" class="paper-available note-muted"></p>
+    <label class="paper-field">
+      Stop-loss (EUR) – prodaj ako bid padne na ili ispod
+      <input id="paper-exits-stop-loss" name="stop_loss" type="text" inputmode="decimal"
+             autocomplete="off" placeholder="nije postavljen">
+    </label>
+    <p id="paper-exits-stop-loss-distance" class="paper-available note-muted"></p>
+    <label class="paper-field">
+      Take-profit (EUR) – prodaj ako bid poraste na ili iznad
+      <input id="paper-exits-take-profit" name="take_profit" type="text" inputmode="decimal"
+             autocomplete="off" placeholder="nije postavljen">
+    </label>
+    <p id="paper-exits-take-profit-distance" class="paper-available note-muted"></p>
+    <div class="paper-form-actions">
+      <button type="submit" id="paper-exits-save" class="note-button">Sačuvaj</button>
+      <button type="button" id="paper-exits-clear" class="note-button">Ukloni oba</button>
+      <button type="button" id="paper-exits-cancel" class="note-button">Zatvori</button>
+    </div>
+    <p id="paper-exits-error" class="note-error" role="alert" hidden></p>
+  </form>
+{% endmacro %}
 <section id="paper-panel" class="panel panel-paper" aria-labelledby="paper-title"
          {% if paper_pair %}data-symbol="{{ paper_pair.symbol }}" data-display="{{ paper_pair.display_symbol }}"{% endif %}>
   <div class="paper-banner" role="note">
@@ -21,7 +49,11 @@
       <div><dt>Trenutna cena</dt><dd data-field="price">—</dd></div>
       <div><dt>Vrednost</dt><dd data-field="market_value">—</dd></div>
       <div><dt>Dobitak/gubitak</dt><dd><span data-field="unrealized_pnl">—</span> (<span data-field="unrealized_pnl_percent">—</span>)</dd></div>
+      <div><dt>Stop-loss</dt><dd data-field="stop_loss_price">—</dd></div>
+      <div><dt>Take-profit</dt><dd data-field="take_profit_price">—</dd></div>
     </dl>
+    <button type="button" class="note-button paper-exits-open" data-exits-symbol="{{ paper_pair.symbol }}" hidden>Izmeni SL/TP</button>
+    {{ exits_form() }}
   </div>
   <div id="paper-pair-actions" class="paper-pair-actions" hidden>
     <button type="button" class="paper-buy" data-open-side="buy">Kupi – virtuelno</button>
@@ -166,11 +198,14 @@
           <th class="num">Vrednost</th>
           <th class="num">Dobitak/gubitak</th>
           <th class="num">%</th>
+          <th class="num"><abbr title="Stop-loss">SL</abbr></th>
+          <th class="num"><abbr title="Take-profit">TP</abbr></th>
         </tr>
       </thead>
       <tbody id="paper-positions-body"></tbody>
     </table>
   </div>
+  {{ exits_form() }}
 
   <div class="export-header">
     <h3>Istorija trgovanja <span class="note-muted">(poslednjih 50)</span></h3>

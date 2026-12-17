@@ -45,6 +45,10 @@ class Position(Base):
     reserved_quantity: Mapped[Decimal] = mapped_column(DecimalString, default=Decimal("0"))
     # Total EUR paid for the quantity, buy fees included; the average price is derived from it.
     cost_basis: Mapped[Decimal] = mapped_column(DecimalString)
+    # Exit levels (SPEC 17.9a): sell everything when the bid falls to stop_loss_price or rises
+    # to take_profit_price. They live on the row, so a new position never inherits old ones.
+    stop_loss_price: Mapped[Decimal | None] = mapped_column(DecimalString, default=None)
+    take_profit_price: Mapped[Decimal | None] = mapped_column(DecimalString, default=None)
     opened_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utc_now, onupdate=utc_now
@@ -60,7 +64,8 @@ class Trade(Base):
     account_id: Mapped[int] = mapped_column(ForeignKey("paper_accounts.id"))
     symbol: Mapped[str] = mapped_column(String(20))
     side: Mapped[str] = mapped_column(String(4))  # "buy" or "sell"
-    order_type: Mapped[str] = mapped_column(String(6))  # "market" or "limit"
+    # "market", "limit", "stop_loss" or "take_profit"
+    order_type: Mapped[str] = mapped_column(String(11))
     # Set by limit order fills (SPEC 17.9). No foreign key: a reset deletes the trades but
     # keeps the limit orders as history.
     limit_order_id: Mapped[int | None] = mapped_column(Integer, default=None)

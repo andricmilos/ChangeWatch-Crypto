@@ -14,6 +14,8 @@
 // Fired alerts (/api/alerts) load next to the notes with the same loadId, buffering and candle
 // rules, and alert_triggered adds a marker live. Executed virtual trades (/api/paper/trades) do
 // the same with paper_trade, and paper_reset removes them. All share one markers object.
+// The stop-loss and take-profit of the selected pair's virtual position are dashed price lines;
+// they follow every account the paper panel receives and the "trades" toggle.
 
 const chartPanel = (() => {
   const elements = {
@@ -65,6 +67,10 @@ const chartPanel = (() => {
       shape: "arrowDown",
       color: "#f85149",
     },
+  };
+  const EXIT_LINES = {
+    stop_loss_price: { title: "SL", color: "#f85149" },
+    take_profit_price: { title: "TP", color: "#3fb950" },
   };
   // Newest virtual trades of the pair loaded for the chart; older ones are not drawn.
   const TRADES_LIMIT = 200;
@@ -118,6 +124,8 @@ const chartPanel = (() => {
     tradesFromMs: null,
     tradesLoading: false,
     tradeBuffer: [],
+    // symbol -> { stop_loss_price, take_profit_price } of every virtual position.
+    exitLevels: new Map(),
     // Which markers the toggles above the chart show; remembered in localStorage.
     show: { notes: true, alerts: true, trades: true },
     // Candle time under the crosshair, so the hover list follows live note and alert changes.
@@ -179,6 +187,7 @@ const chartPanel = (() => {
       handleNoteMessage() {},
       handleAlertTriggered() {},
       handlePaperMessage() {},
+      setExitLevels() {},
       setStale() {},
       selectInterval() {},
       getInterval() {
@@ -189,7 +198,8 @@ const chartPanel = (() => {
     };
   }
 
-  const { createChart, createSeriesMarkers, CandlestickSeries, LineSeries } = LightweightCharts;
+  const { createChart, createSeriesMarkers, CandlestickSeries, LineSeries, LineStyle } =
+    LightweightCharts;
   const chart = createChart(elements.container, {
     autoSize: true,
     layout: { background: { type: "solid", color: "#0f1420" }, textColor: "#c9d1e0" },
@@ -198,6 +208,8 @@ const chartPanel = (() => {
   });
   let series = createSeries();
   let markers = createSeriesMarkers(series, []);
+  // Price lines of the current series; dropped (not removed) with a removed series.
+  let exitLines = [];
 
   function createSeries() {
     return state.chartType === "line"
@@ -414,6 +426,7 @@ const chartPanel = (() => {
     }
     renderMarkerButtons();
     renderMarkers();
+    renderExitLines();
   }
 
   // ---------- Fired alerts ----------
@@ -534,6 +547,42 @@ const chartPanel = (() => {
     if (state.tradesFromMs === null) return;
     applyPaperMessage(message);
     renderMarkers();
+  }
+
+  // ---------- Stop-loss and take-profit lines ----------
+
+  function setExitLevels(positions) {
+    state.exitLevels = new Map(
+      positions.map((position) => [
+        position.symbol,
+        {
+          stop_loss_price: position.stop_loss_price ?? null,
+          take_profit_price: position.take_profit_price ?? null,
+        },
+      ]),
+    );
+    renderExitLines();
+  }
+
+  function renderExitLines() {
+    for (const line of exitLines) series.removePriceLine(line);
+    exitLines = [];
+    const levels = state.exitLevels.get(state.symbol);
+    if (!levels || !state.show.trades) return;
+    for (const [field, { title, color }] of Object.entries(EXIT_LINES)) {
+      const price = toNumber(levels[field]);
+      if (price === null) continue;
+      exitLines.push(
+        series.createPriceLine({
+          price,
+          color,
+          title,
+          lineWidth: 1,
+          lineStyle: LineStyle.Dashed,
+          axisLabelVisible: true,
+        }),
+      );
+    }
   }
 
   // ---------- Notes ----------
@@ -1014,6 +1063,7 @@ const chartPanel = (() => {
     setPicking(false);
     closeNoteForm();
     showPanelError(null);
+    renderExitLines();
     reload();
   }
 
@@ -1043,8 +1093,10 @@ const chartPanel = (() => {
     }
     markers.detach();
     chart.removeSeries(series);
+    exitLines = [];
     series = createSeries();
     markers = createSeriesMarkers(series, []);
+    renderExitLines();
     reload();
   }
 
@@ -1105,6 +1157,7 @@ const chartPanel = (() => {
     handleNoteMessage,
     handleAlertTriggered,
     handlePaperMessage,
+    setExitLevels,
     setStale,
     selectInterval,
     getInterval,

@@ -590,3 +590,118 @@ def test_limit_order_errors_match_documentation(client):
             (429, over_limit(write_limiter, cancel(999))),
         ],
     )
+
+
+# ---------- Stop-loss and take-profit ----------
+
+
+def put_exits(client: TestClient, symbol: str = "BTCEUR", **body: Any) -> Response:
+    return client.put(f"/api/paper/positions/{symbol}/exits", json=body)
+
+
+def test_set_and_remove_exit_levels(client):
+    order(client)
+
+    response = put_exits(client, stop_loss="45000", take_profit=55000)
+
+    assert response.status_code == 200
+    body = response.json()
+    assert (body["virtual"], body["symbol"]) == (True, "BTCEUR")
+    assert (body["stop_loss_price"], body["take_profit_price"]) == ("45000", "55000")
+    [position] = client.get("/api/paper/positions").json()["items"]
+    assert (position["stop_loss_price"], position["take_profit_price"]) == ("45000", "55000")
+
+    # null and a missing key both remove a level; the symbol is normalized like elsewhere.
+    body = put_exits(client, "btc-eur", stop_loss=None).json()
+    assert (body["stop_loss_price"], body["take_profit_price"]) == (None, None)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"stop_loss": "0"},
+        {"stop_loss": "-1"},
+        {"take_profit": "0"},
+        {"take_profit": "NaN"},
+        {"stop_loss": "1000000001"},
+        {"stop_loss": "abc"},
+    ],
+)
+def test_invalid_exit_level_is_422(client, body):
+    order(client)
+
+    assert put_exits(client, **body).status_code == 422
+
+
+def test_exit_level_on_the_wrong_side_of_the_bid_is_422_with_a_message(client):
+    order(client)
+
+    stop_loss = put_exits(client, stop_loss="50000")
+    take_profit = put_exits(client, take_profit="49000")
+
+    assert (stop_loss.status_code, stop_loss.json()["detail"]) == (
+        422,
+        "Stop-loss mora biti ispod trenutne cene (49900)",
+    )
+    assert (take_profit.status_code, take_profit.json()["detail"]) == (
+        422,
+        "Take-profit mora biti iznad trenutne cene (49900)",
+    )
+
+
+def test_exit_levels_without_a_position_or_pair_are_404(client):
+    assert put_exits(client, stop_loss="45000").status_code == 404
+    assert put_exits(client, "XRPEUR", stop_loss="45000").status_code == 404
+
+
+def test_exit_levels_errors_match_documentation(client):
+    schema = client.get("/openapi.json").json()
+    paper = app.dependency_overrides[get_paper_service]()
+    order(client)
+
+    def send(symbol: str = "BTCEUR", **body: Any) -> Callable[[], Response]:
+        return lambda: put_exits(client, symbol, **body)
+
+    def stale() -> Response:
+        saved = paper.market_service.client.last_message_at
+        paper.market_service.client.last_message_at = datetime.now(UTC) - timedelta(minutes=5)
+        try:
+            return put_exits(client, stop_loss="45000")
+        finally:
+            paper.market_service.client.last_message_at = saved
+
+    def disabled() -> Response:
+        paper.settings.paper_trading_enabled = False
+        try:
+            return put_exits(client, stop_loss="45000")
+        finally:
+            paper.settings.paper_trading_enabled = True
+
+    assert_errors_match(
+        schema,
+        "put",
+        "/api/paper/positions/{symbol}/exits",
+        [
+            (403, disabled),
+            (404, send("ETHEUR", stop_loss="45000")),
+            (422, send(stop_loss="50000")),
+            (429, over_limit(write_limiter, send(stop_loss="45000"))),
+            (503, stale),
+        ],
+    )
+
+
+def test_reset_removes_exit_levels(client):
+    order(client)
+    put_exits(client, stop_loss="45000", take_profit="55000")
+
+    client.post("/api/paper/reset", json={"confirm": True})
+    order(client)
+
+    [position] = client.get("/api/paper/positions").json()["items"]
+    assert (position["stop_loss_price"], position["take_profit_price"]) == (None, None)
+
+
+@pytest.mark.parametrize("settings", [Settings(_env_file=None, paper_trading_enabled=False)])
+def test_switched_off_server_rejects_exit_levels(client, settings):
+    assert put_exits(client, stop_loss="45000").status_code == 403

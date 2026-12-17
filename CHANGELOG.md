@@ -5,6 +5,22 @@ Sve značajne promene u projektu beleže se u ovom fajlu.
 Format prati [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), a verzije
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- Stop-loss i take-profit za virtuelnu poziciju: kad kupovna cena (bid) padne na stop-loss
+  ili dostigne take-profit, cela pozicija se prodaje tržišno, tačno jednom, a otvoreni limit
+  nalozi prodaje tog para se prvo otkazuju. Nivoi se menjaju u koloni „SL“/„TP“ tabele
+  pozicija (uz udaljenost od trenutne cene u %), crtaju se na grafikonu para kao isprekidane
+  linije, a izvršenje javlja obaveštenje „Stop-loss izvršen: BTC/EUR“
+  (`PUT /api/paper/positions/{symbol}/exits`).
+
+### Changed
+
+- Pri pokretanju se postojećim tabelama dodaju nove kolone modela koje im nedostaju
+  (`create_all` ne menja postojeće tabele).
+
 ## [0.3.0] – 2026-12-13
 
 ### Added

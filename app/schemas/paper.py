@@ -13,6 +13,7 @@ Side = Literal["buy", "sell"]
 PriceSource = Literal["ask", "bid", "last", "limit"]
 Freshness = Literal["live", "stale", "no_data"]
 LimitOrderStatus = Literal["open", "filled", "cancelled"]
+OrderType = Literal["market", "limit", "stop_loss", "take_profit"]
 MAX_ORDER_VALUE = Decimal("1000000000")
 PRICE_SOURCE_DESCRIPTION = (
     "ask for a buy, bid for a sell; last when the pair has no bid/ask; limit for a limit order."
@@ -100,6 +101,32 @@ class LimitOrderIn(MarketOrderIn):
     )
 
 
+ExitPrice = Annotated[
+    Decimal | None,
+    Field(
+        gt=0,
+        le=MAX_ORDER_VALUE,
+        decimal_places=8,
+        description="EUR price; at most the pair's price decimals; null removes the level.",
+    ),
+]
+
+
+class ExitsIn(BaseModel):
+    """Both levels of a position at once (SPEC 17.9a); a missing or null one is removed."""
+
+    stop_loss: ExitPrice = Field(
+        default=None,
+        description="Sell everything when the bid falls to it or below; below the current bid.",
+        examples=["45000"],
+    )
+    take_profit: ExitPrice = Field(
+        default=None,
+        description="Sell everything when the bid rises to it or above; above the current bid.",
+        examples=["60000"],
+    )
+
+
 class ResetIn(BaseModel):
     confirm: Literal[True] = Field(
         description="Must be true; positions and the whole history are deleted.",
@@ -122,7 +149,10 @@ class TradeOut(VirtualModel):
     id: int = Field(description="Trade id.", examples=[12])
     symbol: str = Field(description="Pair in Binance format.", examples=["BTCEUR"])
     side: Side = Field(description="buy or sell.", examples=["buy"])
-    order_type: Literal["market", "limit"] = Field(description="Order type.", examples=["market"])
+    order_type: OrderType = Field(
+        description="market, limit, or stop_loss / take_profit for an exit level's sell.",
+        examples=["market"],
+    )
     quantity: Decimal = Field(description="Executed quantity.", examples=["0.00345"])
     price: Decimal = Field(description="Execution price in EUR.", examples=["72310.00"])
     price_source: PriceSource = Field(description=PRICE_SOURCE_DESCRIPTION, examples=["ask"])
@@ -170,6 +200,16 @@ class PositionView(VirtualModel):
         examples=["72382.60869565"],
     )
     cost_basis: Decimal = Field(description="EUR paid, buy fees included.", examples=["249.72"])
+    stop_loss_price: Decimal | None = Field(
+        default=None,
+        description="The whole position is sold when the bid falls to it; null when not set.",
+        examples=["65000"],
+    )
+    take_profit_price: Decimal | None = Field(
+        default=None,
+        description="The whole position is sold when the bid rises to it; null when not set.",
+        examples=[None],
+    )
     price: Decimal | None = Field(
         description="Current sell price, the last known one when freshness is stale; null "
         "when the pair has no price.",

@@ -16,6 +16,9 @@
 //   a preview; the server still sizes and checks the order, and only "Potvrdi" executes it.
 // - the statistics row (dashboard only) loads GET /api/paper/stats again after
 //   paper_account_updated, at most once a second, since prices move the account constantly.
+// - stop-loss / take-profit (SPEC 17.9a) are edited in one small form per position; the
+//   server checks them against the live bid and sells by itself, so the browser only shows
+//   the distance from the current price and a toast when paper_trade says an exit sold.
 
 const paperPanel = (() => {
   const TRADES_LIMIT = 50;
@@ -32,6 +35,8 @@ const paperPanel = (() => {
     limit: "limit cena",
   };
   const SIDE_LABELS = { buy: "Kupovina", sell: "Prodaja" };
+  const EXIT_LABELS = { stop_loss: "Stop-loss", take_profit: "Take-profit" };
+  const TOAST_DURATION_MS = 10000;
   const LIMIT_HINTS = {
     buy: "Kupovina se izvršava po limit ceni kad prodajna cena (ask) padne na nju ili ispod.",
     sell: "Prodaja se izvršava po limit ceni kad kupovna cena (bid) poraste do nje ili iznad.",
@@ -109,6 +114,18 @@ const paperPanel = (() => {
     resetYes: byId("paper-reset-yes"),
     resetNo: byId("paper-reset-no"),
     resetError: byId("paper-reset-error"),
+    exitsOpen: panel.querySelector(".paper-exits-open"),
+    exitsForm: byId("paper-exits-form"),
+    exitsTitle: byId("paper-exits-title"),
+    exitsPrice: byId("paper-exits-price"),
+    exitsStopLoss: byId("paper-exits-stop-loss"),
+    exitsTakeProfit: byId("paper-exits-take-profit"),
+    exitsStopLossDistance: byId("paper-exits-stop-loss-distance"),
+    exitsTakeProfitDistance: byId("paper-exits-take-profit-distance"),
+    exitsSave: byId("paper-exits-save"),
+    exitsClear: byId("paper-exits-clear"),
+    exitsCancel: byId("paper-exits-cancel"),
+    exitsError: byId("paper-exits-error"),
   };
   // The pair page shows one pair; the dashboard the whole account.
   const fixedSymbol = panel?.dataset.symbol ?? null;
@@ -146,7 +163,12 @@ const paperPanel = (() => {
     chart: null,
     series: null,
     connectedBefore: false,
+    // The position whose stop-loss / take-profit form is open; null while it is closed.
+    exitsSymbol: null,
+    exitsBusy: false,
   };
+  // Called with every new account, e.g. so the chart can draw the exit levels.
+  const accountListeners = [];
 
   // ---------- Formatting ----------
 
@@ -288,6 +310,7 @@ const paperPanel = (() => {
     state.accountVersion += 1;
     state.account = account;
     renderAccount();
+    for (const listener of accountListeners) listener(account);
   }
 
   function renderAccount() {
@@ -298,6 +321,7 @@ const paperPanel = (() => {
     if (elements.pairPosition) renderPairPosition();
     renderAvailable();
     renderPercentButtons();
+    renderExitsForm();
   }
 
   function renderOverview() {
@@ -368,8 +392,31 @@ const paperPanel = (() => {
       cell(formatEur(position.market_value)),
       signedCell(formatEur(position.unrealized_pnl, true), position.unrealized_pnl),
       signedCell(formatPercent(position.unrealized_pnl_percent), position.unrealized_pnl_percent),
+      exitCell(position, "stop_loss_price"),
+      exitCell(position, "take_profit_price"),
     );
     return row;
+  }
+
+  function exitText(value, symbol) {
+    return value === null ? MISSING : `${formatPrice(value, false, symbol)} €`;
+  }
+
+  // The level, as a button that opens the form while trading is enabled.
+  function exitCell(position, field) {
+    const symbol = position.symbol;
+    const value = position[field];
+    if (!enabled()) return cell(exitText(value, symbol));
+    const td = cell("");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "note-button paper-exit-button";
+    button.textContent = value === null ? "Postavi" : exitText(value, symbol);
+    const label = field === "stop_loss_price" ? "stop-loss" : "take-profit";
+    button.setAttribute("aria-label", `Izmeni ${label} ${displayName(symbol)}`);
+    button.addEventListener("click", () => openExitsForm(symbol));
+    td.append(button);
+    return td;
   }
 
   function renderPositions() {
@@ -386,6 +433,7 @@ const paperPanel = (() => {
     container.querySelector(".paper-position-empty").hidden = position !== null;
     const list = container.querySelector(".paper-stats");
     list.hidden = position === null;
+    elements.exitsOpen.hidden = position === null || !enabled();
     if (position === null) return;
     list.classList.toggle("is-stale", position.freshness !== "live");
     setCell(list, "quantity", quantityText(position.quantity, fixedSymbol));
@@ -404,6 +452,8 @@ const paperPanel = (() => {
       formatPercent(position.unrealized_pnl_percent),
       position.unrealized_pnl_percent,
     );
+    setCell(list, "stop_loss_price", exitText(position.stop_loss_price, fixedSymbol));
+    setCell(list, "take_profit_price", exitText(position.take_profit_price, fixedSymbol));
   }
 
   async function loadAccount() {
@@ -822,6 +872,143 @@ const paperPanel = (() => {
     renderForm();
   }
 
+  // ---------- Stop-loss and take-profit ----------
+
+  function openExitsForm(symbol) {
+    const position = positionOf(symbol);
+    if (position === null || !elements.exitsForm) return;
+    state.exitsSymbol = symbol;
+    elements.exitsTitle.textContent =
+      `Stop-loss i take-profit – ${displayName(symbol)} – VIRTUELNO`;
+    // The exact server strings, as a user would type them.
+    elements.exitsStopLoss.value = position.stop_loss_price ?? "";
+    elements.exitsTakeProfit.value = position.take_profit_price ?? "";
+    showMessage(elements.exitsError, null);
+    elements.exitsForm.hidden = false;
+    renderExitsForm();
+    elements.exitsStopLoss.focus();
+  }
+
+  function closeExitsForm() {
+    if (!elements.exitsForm) return;
+    state.exitsSymbol = null;
+    elements.exitsForm.hidden = true;
+  }
+
+  // "-9.82% od trenutne cene", or why the level would be refused; display only.
+  function distanceText(raw, price, below) {
+    const text = raw.trim().replace(",", ".");
+    if (text === "" || price === null) return "";
+    const level = Number(text);
+    const current = Number(price);
+    if (!Number.isFinite(level) || level <= 0 || !(current > 0)) return "";
+    const percent = formatPercent(String(((level - current) / current) * 100));
+    if (below && level >= current) return `${percent} – mora biti ispod trenutne cene.`;
+    if (!below && level <= current) return `${percent} – mora biti iznad trenutne cene.`;
+    return `${percent} od trenutne cene`;
+  }
+
+  function renderExitsForm() {
+    if (state.exitsSymbol === null) return;
+    const symbol = state.exitsSymbol;
+    const position = positionOf(symbol);
+    // Sold meanwhile (an exit, another visitor, a reset): its levels went with it.
+    if (position === null || !enabled()) {
+      closeExitsForm();
+      return;
+    }
+    const price = position.freshness === "live" ? position.price : null;
+    elements.exitsPrice.textContent =
+      price === null
+        ? "Cena nije aktuelna – nivoi se ne mogu sačuvati dok ne stigne sveža cena."
+        : `Trenutna kupovna cena (bid): ${formatPrice(price, false, symbol)} €`;
+    elements.exitsStopLossDistance.textContent = distanceText(
+      elements.exitsStopLoss.value,
+      price,
+      true,
+    );
+    elements.exitsTakeProfitDistance.textContent = distanceText(
+      elements.exitsTakeProfit.value,
+      price,
+      false,
+    );
+    for (const button of [elements.exitsSave, elements.exitsClear]) {
+      button.disabled = state.exitsBusy;
+    }
+  }
+
+  // An empty field removes the level: null.
+  function exitValue(input, label, symbol) {
+    if (input.value.trim() === "") return { value: null };
+    const parsed = parseAmount(input.value, priceDecimals(symbol) ?? 8);
+    return parsed.error ? { error: `${label}: ${parsed.error}` } : parsed;
+  }
+
+  async function saveExits(clear) {
+    const symbol = state.exitsSymbol;
+    if (symbol === null || state.exitsBusy) return;
+    showMessage(elements.exitsError, null);
+    let body = { stop_loss: null, take_profit: null };
+    if (!clear) {
+      const stopLoss = exitValue(elements.exitsStopLoss, "Stop-loss", symbol);
+      const takeProfit = exitValue(elements.exitsTakeProfit, "Take-profit", symbol);
+      const error = stopLoss.error ?? takeProfit.error;
+      if (error) {
+        showMessage(elements.exitsError, error);
+        return;
+      }
+      body = { stop_loss: stopLoss.value, take_profit: takeProfit.value };
+    }
+    state.exitsBusy = true;
+    renderExitsForm();
+    const url = `/api/paper/positions/${encodeURIComponent(symbol)}/exits`;
+    const result = await send(url, jsonRequest("PUT", body));
+    state.exitsBusy = false;
+    if (result.error) {
+      showMessage(elements.exitsError, result.error);
+      renderExitsForm();
+      return;
+    }
+    closeExitsForm();
+    // paper_account_updated follows; the levels are shown at once in the meantime.
+    const positions = state.account.positions.map((position) =>
+      position.symbol === symbol ? result.body : position,
+    );
+    applyAccount({ ...state.account, positions });
+  }
+
+  function setUpExits() {
+    if (!elements.exitsForm) return;
+    elements.exitsForm.addEventListener("submit", (event) => {
+      event.preventDefault();
+      saveExits(false);
+    });
+    elements.exitsClear.addEventListener("click", () => saveExits(true));
+    elements.exitsCancel.addEventListener("click", closeExitsForm);
+    elements.exitsForm.addEventListener("keydown", (event) => {
+      if (event.key === "Escape") closeExitsForm();
+    });
+    for (const input of [elements.exitsStopLoss, elements.exitsTakeProfit]) {
+      input.addEventListener("input", renderExitsForm);
+    }
+    elements.exitsOpen?.addEventListener("click", () =>
+      openExitsForm(elements.exitsOpen.dataset.exitsSymbol),
+    );
+  }
+
+  // "Stop-loss izvršen: BTC/EUR", where the page has a toast area.
+  function showExitToast(trade) {
+    const container = document.getElementById("toasts");
+    const label = EXIT_LABELS[trade.order_type];
+    if (!container || !label) return;
+    const toast = document.createElement("div");
+    toast.className = "toast";
+    toast.setAttribute("role", "status");
+    toast.textContent = `${label} izvršen: ${displayName(trade.symbol)}`;
+    container.append(toast);
+    setTimeout(() => toast.remove(), TOAST_DURATION_MS);
+  }
+
   // ---------- Open limit orders ----------
 
   function applyLimitOrder(order) {
@@ -937,7 +1124,9 @@ const paperPanel = (() => {
     const symbol = trade.symbol;
     const row = document.createElement("tr");
     const ms = parseUtc(trade.executed_at);
-    const side = cell(SIDE_LABELS[trade.side], trade.side === "buy" ? "positive" : "negative");
+    const exit = EXIT_LABELS[trade.order_type];
+    const sideText = exit ? `${SIDE_LABELS[trade.side]} (${exit})` : SIDE_LABELS[trade.side];
+    const side = cell(sideText, trade.side === "buy" ? "positive" : "negative");
     row.append(
       cell(Number.isNaN(ms) ? MISSING : tradeTimeFormat.format(ms), ""),
       cell(displayName(symbol), "pair"),
@@ -1219,6 +1408,7 @@ const paperPanel = (() => {
       case "paper_trade":
         dropPreviewOfChangedAccount();
         addTrade(message.data);
+        showExitToast(message.data);
         scheduleEquityReload();
         break;
       case "paper_reset":
@@ -1253,8 +1443,13 @@ const paperPanel = (() => {
     setUpEquity();
     setUpReset();
     setUpTradesExport();
+    setUpExits();
     loadAll();
   }
 
-  return { init, handleMessage, connected, refresh };
+  function onAccount(listener) {
+    accountListeners.push(listener);
+  }
+
+  return { init, handleMessage, connected, refresh, onAccount };
 })();

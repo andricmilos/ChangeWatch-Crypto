@@ -6,7 +6,7 @@ from typing import Any
 
 import pytest
 from sqlalchemy import delete as sql_delete
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -1062,3 +1062,282 @@ async def test_limit_orders_are_not_filled_while_trading_is_switched_off(
     await tick(paper, market, bid="47000", ask="47500")
 
     assert (await stored_order(session_factory, placed.order.id)).status == "open"
+
+
+# ---------- Stop-loss and take-profit ----------
+
+
+async def exit_tick(paper, market, **prices: str) -> None:
+    """A new price, handed to the exit level subscriber as the event bus would."""
+    await market.quote(**prices)
+    await paper.handle_exit_event(ticker_event(market.service))
+
+
+async def bought(paper) -> None:
+    # 0.01998 BTC for 1000.00 EUR at the fixture's ask of 50000 (bid 49900).
+    await paper.buy("BTCEUR", amount_eur=D("1000"))
+
+
+async def test_setting_and_removing_exit_levels(paper, market, session_factory, manager):
+    await bought(paper)
+    manager.messages.clear()
+
+    view = await paper.set_exits("BTCEUR", D("45000"), D("55000"))
+
+    assert (view.stop_loss_price, view.take_profit_price) == (D("45000"), D("55000"))
+    _, [position], _ = await stored(session_factory)
+    assert (position.stop_loss_price, position.take_profit_price) == (D("45000"), D("55000"))
+    assert paper.exit_levels("BTCEUR") == paper_trading_service.ExitLevels(D("45000"), D("55000"))
+    assert [m["type"] for m in manager.messages] == ["paper_account_updated"]
+    [sent] = manager.messages[0]["data"]["positions"]
+    assert (sent["stop_loss_price"], sent["take_profit_price"]) == ("45000", "55000")
+
+    # Each call replaces both levels: a missing one is removed.
+    view = await paper.set_exits("BTCEUR", D("46000"), None)
+    assert (view.stop_loss_price, view.take_profit_price) == (D("46000"), None)
+    view = await paper.set_exits("BTCEUR", None, None)
+
+    assert (view.stop_loss_price, view.take_profit_price) == (None, None)
+    _, [position], _ = await stored(session_factory)
+    assert (position.stop_loss_price, position.take_profit_price) == (None, None)
+    assert paper.exit_levels("BTCEUR") is None
+
+
+@pytest.mark.parametrize(
+    ("stop_loss", "take_profit", "detail"),
+    [
+        ("49900", None, "Stop-loss mora biti ispod trenutne cene (49900)"),
+        ("50500", None, "Stop-loss mora biti ispod trenutne cene (49900)"),
+        (None, "49900", "Take-profit mora biti iznad trenutne cene (49900)"),
+        ("45000", "49000", "Take-profit mora biti iznad trenutne cene (49900)"),
+        ("45000.001", None, "Stop-loss može imati najviše 2 decimala"),
+        (None, "55000.001", "Take-profit može imati najviše 2 decimala"),
+    ],
+)
+async def test_invalid_exit_levels_are_refused(
+    paper, market, session_factory, manager, stop_loss, take_profit, detail
+):
+    await bought(paper)
+    await paper.set_exits("BTCEUR", D("40000"), D("60000"))
+    manager.messages.clear()
+
+    error = await rejected(
+        paper.set_exits(
+            "BTCEUR",
+            None if stop_loss is None else D(stop_loss),
+            None if take_profit is None else D(take_profit),
+        )
+    )
+
+    assert (error.status_code, error.detail) == (422, detail)
+    # Nothing changed.
+    _, [position], _ = await stored(session_factory)
+    assert (position.stop_loss_price, position.take_profit_price) == (D("40000"), D("60000"))
+    assert manager.messages == []
+
+
+async def test_refused_exit_level_shows_the_price_without_trailing_zeros(paper, market):
+    await bought(paper)
+    await market.quote(bid="42817.75000000", ask="42817.76000000")
+
+    error = await rejected(paper.set_exits("BTCEUR", D("43000"), None))
+
+    assert error.detail == "Stop-loss mora biti ispod trenutne cene (42817.75)"
+
+
+async def test_exit_levels_need_a_position_and_a_live_price(paper, market):
+    missing = await rejected(paper.set_exits("BTCEUR", D("45000"), None))
+    await bought(paper)
+    market.go_stale()
+    stale = await rejected(paper.set_exits("BTCEUR", D("45000"), None))
+
+    assert (missing.status_code, missing.detail) == (404, "Nema otvorene pozicije za BTCEUR")
+    assert stale.status_code == 503
+    # Removing the levels checks no price.
+    await paper.set_exits("BTCEUR", None, None)
+
+
+async def test_stop_loss_sells_everything_at_the_bid_on_its_level(
+    paper, market, session_factory, manager
+):
+    await bought(paper)
+    await paper.set_exits("BTCEUR", D("45000"), D("55000"))
+    manager.messages.clear()
+
+    await exit_tick(paper, market, bid="45000.01", ask="45010")
+    assert paper.exit_levels("BTCEUR") is not None
+    assert manager.messages == []
+
+    await exit_tick(paper, market, bid="45000", ask="45010")
+
+    account, positions, trades = await stored(session_factory)
+    [trade, _] = await paper.trades()
+    assert (trade.order_type, trade.side, trade.quantity) == ("stop_loss", "sell", D("0.01998"))
+    # 0.01998 × 45000 = 899.10, fee 0.90; cost basis 1000.00.
+    assert (trade.price, trade.price_source, trade.fee) == (D("45000"), "bid", D("0.90"))
+    assert trade.realized_pnl == D("-101.80")
+    assert (account.cash_balance, positions, trades) == (D("9898.20"), [], 2)
+    assert paper.exit_levels("BTCEUR") is None
+    assert [m["type"] for m in manager.messages] == ["paper_trade", "paper_account_updated"]
+    assert manager.messages[0]["data"]["order_type"] == "stop_loss"
+
+
+async def test_take_profit_sells_everything_at_the_bid_on_its_level(paper, market, session_factory):
+    await bought(paper)
+    await paper.set_exits("BTCEUR", D("45000"), D("55000"))
+
+    await exit_tick(paper, market, bid="54999.99", ask="55010")
+    assert paper.exit_levels("BTCEUR") is not None
+
+    await exit_tick(paper, market, bid="55000", ask="55010")
+
+    _, positions, _ = await stored(session_factory)
+    [trade, _] = await paper.trades()
+    assert (trade.order_type, trade.price, trade.quantity) == (
+        "take_profit",
+        D("55000"),
+        D("0.01998"),
+    )
+    assert positions == []
+
+
+async def test_100_rapid_prices_execute_an_exit_exactly_once(
+    paper, market, market_service, session_factory
+):
+    await bought(paper)
+    await paper.set_exits("BTCEUR", D("45000"), None)
+    await market.quote(bid="44000", ask="44010")
+    events = [ticker_event(market_service) for _ in range(100)]
+
+    await asyncio.gather(*(paper.handle_exit_event(event) for event in events))
+
+    _, positions, trades = await stored(session_factory)
+    assert (positions, trades) == ([], 2)
+    [sell, _] = await paper.trades()
+    assert sell.quantity == D("0.01998")
+
+
+async def test_an_exit_already_gone_in_the_database_is_not_executed(paper, market, session_factory):
+    await bought(paper)
+    await paper.set_exits("BTCEUR", D("45000"), None)
+    async with session_factory() as session, session.begin():
+        await session.execute(update(Position).values(stop_loss_price=None))
+
+    assert await paper.trigger_exit("BTCEUR", "stop_loss") is None
+    _, [position], trades = await stored(session_factory)
+    assert (position.quantity, trades) == (D("0.01998"), 1)
+
+
+async def test_stale_price_never_triggers_an_exit(paper, market, session_factory):
+    await bought(paper)
+    await paper.set_exits("BTCEUR", D("45000"), D("55000"))
+    await market.quote(bid="44000", ask="44010")
+    market.go_stale()
+
+    await paper.handle_exit_event(ticker_event(market.service))
+
+    _, [position], trades = await stored(session_factory)
+    assert (position.stop_loss_price, trades) == (D("45000"), 1)
+    assert paper.exit_levels("BTCEUR") is not None
+
+
+async def test_exit_cancels_the_sell_limit_orders_first(paper, market, session_factory, manager):
+    await bought(paper)
+    sell = await paper.place_limit_order(
+        OrderRequest("BTCEUR", "sell", quantity=D("0.01")), D("51000")
+    )
+    buy = await paper.place_limit_order(limit_buy(), D("40000"))
+    await paper.set_exits("BTCEUR", D("45000"), None)
+    manager.messages.clear()
+
+    await exit_tick(paper, market, bid="45000", ask="45010")
+
+    assert (await stored_order(session_factory, sell.order.id)).status == "cancelled"
+    # A buy of the pair has nothing to do with the position and stays open.
+    assert (await stored_order(session_factory, buy.order.id)).status == "open"
+    assert [order.id for order in paper.open_limit_orders("BTCEUR")] == [buy.order.id]
+    account, positions, _ = await stored(session_factory)
+    [trade, _] = await paper.trades()
+    # The reserved quantity is sold too.
+    assert (trade.quantity, positions) == (D("0.01998"), [])
+    assert account.reserved_cash == buy.order.reserved_eur
+    assert [m["type"] for m in manager.messages] == [
+        "paper_limit_order_updated",
+        "paper_trade",
+        "paper_account_updated",
+    ]
+    assert manager.messages[0]["data"]["status"] == "cancelled"
+
+
+async def test_a_new_buy_does_not_inherit_old_exit_levels(paper, market, session_factory):
+    await bought(paper)
+    await paper.set_exits("BTCEUR", D("45000"), None)
+    await exit_tick(paper, market, bid="45000", ask="45010")
+
+    await paper.buy("BTCEUR", amount_eur=D("500"))
+    await exit_tick(paper, market, bid="44000", ask="44010")
+
+    _, [position], trades = await stored(session_factory)
+    assert (position.stop_loss_price, position.take_profit_price) == (None, None)
+    assert paper.exit_levels("BTCEUR") is None
+    assert trades == 3
+
+
+async def test_reset_removes_exit_levels(paper, market, session_factory):
+    await bought(paper)
+    await paper.set_exits("BTCEUR", D("45000"), D("55000"))
+
+    await paper.reset()
+
+    assert paper.exit_levels("BTCEUR") is None
+    await bought(paper)
+    _, [position], _ = await stored(session_factory)
+    assert (position.stop_loss_price, position.take_profit_price) == (None, None)
+    await exit_tick(paper, market, bid="44000", ask="44010")
+    _, _, trades = await stored(session_factory)
+    assert trades == 1
+
+
+async def test_failed_exit_keeps_the_levels(paper, market, session_factory, monkeypatch):
+    await bought(paper)
+    await paper.set_exits("BTCEUR", D("45000"), None)
+
+    async def broken_snapshot(session, view):
+        raise RuntimeError("disk full")
+
+    monkeypatch.setattr(paper, "_add_snapshot", broken_snapshot)
+    with pytest.raises(RuntimeError):
+        await exit_tick(paper, market, bid="44000", ask="44010")
+
+    _, [position], trades = await stored(session_factory)
+    assert (position.stop_loss_price, position.quantity, trades) == (D("45000"), D("0.01998"), 1)
+    # Still in memory, so the next price sells.
+    monkeypatch.undo()
+    await paper.handle_exit_event(ticker_event(market.service))
+    _, positions, _ = await stored(session_factory)
+    assert positions == []
+
+
+async def test_exit_levels_are_loaded_at_startup(
+    paper, market, session_factory, market_service, settings, precision
+):
+    await bought(paper)
+    await paper.set_exits("BTCEUR", D("45000"), None)
+
+    restarted = PaperTradingService(session_factory, market_service, settings, precision)
+    await restarted.ensure_account()
+
+    assert restarted.exit_levels("BTCEUR") == paper_trading_service.ExitLevels(D("45000"), None)
+
+
+async def test_exits_do_not_run_while_trading_is_switched_off(
+    paper, market, settings, session_factory
+):
+    await bought(paper)
+    await paper.set_exits("BTCEUR", D("45000"), None)
+    settings.paper_trading_enabled = False
+
+    await exit_tick(paper, market, bid="44000", ask="44010")
+
+    _, [position], _ = await stored(session_factory)
+    assert position.quantity == D("0.01998")
