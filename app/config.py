@@ -3,52 +3,102 @@ from decimal import Decimal
 from functools import lru_cache
 from typing import Any
 
-from pydantic import field_validator, model_validator
+from pydantic import Field, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
-    app_env: str = "development"
-    host: str = "127.0.0.1"
-    port: int = 8000
-    log_level: str = "INFO"
-    database_url: str = "sqlite+aiosqlite:///./data/changewatch.db"
-    supported_symbols: list[str] = ["BTCEUR", "ETHEUR", "SOLEUR", "BNBEUR", "ADAEUR"]
-    binance_ws_url: str = "wss://data-stream.binance.vision"
-    binance_rest_url: str = "https://data-api.binance.vision"
-    stale_after_seconds: int = 15
-    reconnect_initial_delay: float = 1.0
-    reconnect_max_delay: float = 60.0
-    kline_intervals: list[str] = ["1m", "5m", "15m", "1h"]
-    receive_timeout_seconds: int = 30
-    rolling_windows: list[str] = ["1h", "4h"]
+    app_env: str = Field(
+        "development",
+        description="Okruženje aplikacije; development uključuje automatsko ponovno učitavanje",
+    )
+    host: str = Field("127.0.0.1", description="Adresa na kojoj server sluša")
+    port: int = Field(8000, description="Port na kom server sluša")
+    log_level: str = Field("INFO", description="Nivo logovanja (DEBUG, INFO, WARNING, ERROR)")
+    database_url: str = Field(
+        "sqlite+aiosqlite:///./data/changewatch.db",
+        description="Adresa baze podataka u SQLAlchemy formatu",
+    )
+    supported_symbols: list[str] = Field(
+        ["BTCEUR", "ETHEUR", "SOLEUR", "BNBEUR", "ADAEUR"],
+        description="Binance parovi koje aplikacija prati",
+    )
+    binance_ws_url: str = Field(
+        "wss://data-stream.binance.vision", description="Adresa Binance WebSocket strima"
+    )
+    binance_rest_url: str = Field(
+        "https://data-api.binance.vision", description="Adresa Binance REST API-ja"
+    )
+    stale_after_seconds: int = Field(
+        15, description="Posle koliko sekundi bez poruke je podatak zastareo"
+    )
+    reconnect_initial_delay: float = Field(
+        1.0, description="Prva pauza u sekundama pre ponovnog povezivanja na strim"
+    )
+    reconnect_max_delay: float = Field(
+        60.0, description="Najduža pauza u sekundama između pokušaja ponovnog povezivanja"
+    )
+    kline_intervals: list[str] = Field(
+        ["1m", "5m", "15m", "1h"], description="Intervali sveća koje grafikon nudi"
+    )
+    receive_timeout_seconds: int = Field(
+        30, description="Posle koliko sekundi bez ijedne poruke se veza sa strimom obnavlja"
+    )
+    rolling_windows: list[str] = Field(
+        ["1h", "4h"], description="Klizni prozori za promenu cene (dozvoljeno: 1h i 4h)"
+    )
     # While the stream has been down this long, prices are polled from REST at this interval.
-    rest_fallback_after_seconds: int = 30
-    rest_fallback_interval_seconds: int = 10
+    rest_fallback_after_seconds: int = Field(
+        30, description="Posle koliko sekundi prekida strima se cene preuzimaju preko REST-a"
+    )
+    rest_fallback_interval_seconds: int = Field(
+        10, description="Na koliko sekundi se cene preuzimaju preko REST-a dok strim ne radi"
+    )
     # Spread (in % of the mid price) above which a market is flagged as less liquid.
-    spread_warning_percent: Decimal = Decimal("0.5")
+    spread_warning_percent: Decimal = Field(
+        Decimal("0.5"),
+        description="Spred u % srednje cene iznad kog se tržište označava kao manje likvidno",
+    )
     # Stored 1m candles older than this are deleted by the periodic cleanup.
-    candle_retention_days: int = 30
+    candle_retention_days: int = Field(30, description="Koliko dana se čuvaju minutne sveće u bazi")
     # False makes chart notes read-only, e.g. for a public demo where anyone could edit them.
-    notes_write_enabled: bool = True
+    notes_write_enabled: bool = Field(
+        True, description="Da li posetioci mogu da menjaju beleške i tagove (false = samo čitanje)"
+    )
     # Top bids and asks per pair from the <symbol>@depth<levels> stream (1000 ms updates).
-    orderbook_enabled: bool = True
-    orderbook_levels: int = 10
+    orderbook_enabled: bool = Field(True, description="Da li se prati knjiga naloga")
+    orderbook_levels: int = Field(
+        10, description="Broj nivoa knjige naloga po strani (5, 10 ili 20)"
+    )
     # A pair's order book older than this is shown as stale; Binance sends one every second.
-    orderbook_stale_seconds: int = 5
+    orderbook_stale_seconds: int = Field(
+        5, description="Posle koliko sekundi je knjiga naloga zastarela"
+    )
     # Per-subscriber queue sizes (see EventBus). "latest" holds one event per pair and kind,
     # so it rarely fills; "keep_all" must absorb a burst while the database is slow.
-    event_queue_size_latest: int = 100
-    event_queue_size_keep_all: int = 1000
+    event_queue_size_latest: int = Field(
+        100, description="Veličina reda događaja za pretplatnike kojima treba samo poslednji"
+    )
+    event_queue_size_keep_all: int = Field(
+        1000, description="Veličina reda događaja za pretplatnike kojima treba svaki događaj"
+    )
     # Virtual trading with made-up EUR (SPEC 17); nothing is ever sent to the exchange.
     # False makes every paper change a 403 while the read routes keep working.
-    paper_trading_enabled: bool = True
-    paper_starting_balance: Decimal = Decimal("10000")
+    paper_trading_enabled: bool = Field(
+        True, description="Da li je virtuelno trgovanje uključeno (false = samo čitanje)"
+    )
+    paper_starting_balance: Decimal = Field(
+        Decimal("10000"), description="Početno stanje virtuelnog računa u EUR"
+    )
     # Approximate fee in percent; the real Binance fee depends on account tier and BNB discount.
-    paper_fee_percent: Decimal = Decimal("0.1")
-    paper_min_order_eur: Decimal = Decimal("10")
+    paper_fee_percent: Decimal = Field(
+        Decimal("0.1"), description="Provizija po virtuelnom nalogu u procentima"
+    )
+    paper_min_order_eur: Decimal = Field(
+        Decimal("10"), description="Najmanji iznos virtuelnog naloga u EUR"
+    )
 
     @field_validator("supported_symbols")
     @classmethod

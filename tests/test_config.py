@@ -4,6 +4,7 @@ import pytest
 from pydantic import ValidationError
 
 from app.config import Settings
+from app.tools.gen_env_example import ENV_EXAMPLE_PATH, render_env_example
 
 
 def test_default_values():
@@ -97,3 +98,14 @@ def test_invalid_paper_settings_prevent_startup(values):
 def test_paper_fee_limits_are_inclusive():
     assert Settings(_env_file=None, paper_fee_percent="0").paper_fee_percent == 0
     assert Settings(_env_file=None, paper_fee_percent="5").paper_fee_percent == 5
+
+
+def test_every_setting_has_a_description():
+    missing = [name for name, field in Settings.model_fields.items() if not field.description]
+    assert not missing, f"Settings without a description: {missing}"
+
+
+def test_env_example_matches_settings():
+    assert ENV_EXAMPLE_PATH.read_text(encoding="utf-8") == render_env_example(), (
+        ".env.example is out of date. Pokreni python -m app.tools.gen_env_example"
+    )

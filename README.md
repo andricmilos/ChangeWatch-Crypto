@@ -227,6 +227,9 @@ uvicorn app.main:app --reload
 Alternatively, `python -m app` starts the same server with `HOST` and `PORT` from `.env`
 (default `127.0.0.1:8000`); auto-reload is on only when `APP_ENV=development`.
 
+`.env.example` is generated from `Settings` in `app/config.py`: after adding or changing a
+setting, run `python -m app.tools.gen_env_example` (a test fails until you do).
+
 Checks before committing:
 
 ```bash
