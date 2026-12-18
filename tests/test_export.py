@@ -347,7 +347,7 @@ def test_exports_are_rate_limited(client):
 
 PAPER_HEADER = (
     "time_utc,symbol,side,quantity,price,price_source,fee_eur,total_eur,realized_pnl_eur,"
-    "order_type\r\n"
+    "order_type,reason\r\n"
 )
 
 
@@ -425,6 +425,7 @@ async def test_paper_trades_have_exact_columns_order_and_decimals(client, sessio
             "total_eur",
             "realized_pnl_eur",
             "order_type",
+            "reason",
         ],
         [
             "2026-10-28T12:00:00Z",
@@ -437,6 +438,7 @@ async def test_paper_trades_have_exact_columns_order_and_decimals(client, sessio
             "249.72",
             "",
             "market",
+            "",
         ],
         [
             "2026-10-28T12:05:00.123456Z",
@@ -449,6 +451,7 @@ async def test_paper_trades_have_exact_columns_order_and_decimals(client, sessio
             "74.93",
             "2.60",
             "limit",
+            "",
         ],
     ]
 
@@ -470,6 +473,25 @@ async def test_paper_trade_decimals_are_never_rounded_or_exponents(client, sessi
 
     assert row[3:5] == ["0.00000001", "123456789.12345678"]
     assert row[6:8] == ["0.00000000", "100"]
+
+
+async def test_paper_trade_reason_column_is_protected_from_csv_injection(client, session_factory):
+    await add(
+        session_factory,
+        account(),
+        trade(datetime(2026, 10, 28, 12, 0, tzinfo=UTC), reason="Buying the dip, after news"),
+        trade(datetime(2026, 10, 28, 12, 1, tzinfo=UTC), reason='=HYPERLINK("http://evil")'),
+        trade(datetime(2026, 10, 28, 12, 2, tzinfo=UTC)),
+    )
+
+    [header, *data] = rows(paper_csv(client))
+
+    assert header[-1] == "reason"
+    assert [row[-1] for row in data] == [
+        "Buying the dip, after news",
+        '\'=HYPERLINK("http://evil")',
+        "",
+    ]
 
 
 async def test_paper_trades_filter_by_inclusive_period_and_pair(client, session_factory):

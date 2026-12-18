@@ -119,6 +119,11 @@
                autocomplete="off" placeholder="npr. 65000">
       </label>
       <p id="paper-limit-hint" class="paper-available note-muted" hidden></p>
+      <label class="paper-field">
+        <span>Razlog (opciono) <span id="paper-reason-count" class="note-count" aria-live="polite">0/200</span></span>
+        <input id="paper-reason" name="reason" type="text" autocomplete="off"
+               placeholder="npr. 'kupujem na padu posle vesti'">
+      </label>
       <p id="paper-available" class="paper-available note-muted"></p>
       <p id="paper-reservation" class="paper-reservation" hidden></p>
       <div class="paper-form-actions">
@@ -225,6 +230,7 @@
           <th class="num">Cena</th>
           <th class="num">Naknada</th>
           <th class="num">Ukupno</th>
+          <th class="paper-reason-col"><span class="visually-hidden">Razlog</span></th>
         </tr>
       </thead>
       <tbody id="paper-trades-body"></tbody>

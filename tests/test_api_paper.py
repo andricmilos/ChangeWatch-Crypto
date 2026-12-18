@@ -707,3 +707,157 @@ def test_reset_removes_exit_levels(client):
 @pytest.mark.parametrize("settings", [Settings(_env_file=None, paper_trading_enabled=False)])
 def test_switched_off_server_rejects_exit_levels(client, settings):
     assert put_exits(client, stop_loss="45000").status_code == 403
+
+
+# ---------- Trade reasons ----------
+
+
+def patch_reason(client: TestClient, trade_id: int, reason: Any) -> Response:
+    return client.patch(f"/api/paper/trades/{trade_id}", json={"reason": reason})
+
+
+def test_order_with_reason_stores_it_trimmed(client):
+    response = order(client, reason="  Buying the dip after the news  ")
+
+    assert response.status_code == 201
+    assert response.json()["trade"]["reason"] == "Buying the dip after the news"
+    [trade] = client.get("/api/paper/trades").json()["items"]
+    assert trade["reason"] == "Buying the dip after the news"
+
+
+@pytest.mark.parametrize("body", [{}, {"reason": None}, {"reason": ""}, {"reason": "   "}])
+def test_order_without_reason_has_null(client, body):
+    response = order(client, **body)
+
+    assert response.status_code == 201
+    assert response.json()["trade"]["reason"] is None
+
+
+def test_reason_of_200_characters_is_accepted_but_201_is_422(client):
+    assert order(client, reason="x" * 200).status_code == 201
+    # Counted after trimming, so the spaces do not count.
+    assert order(client, reason=f"  {'x' * 200}  ").status_code == 201
+
+    assert order(client, reason="x" * 201).status_code == 422
+    assert place_limit(client, reason="x" * 201).status_code == 422
+    [trade, *_] = client.get("/api/paper/trades").json()["items"]
+    assert patch_reason(client, trade["id"], "x" * 201).status_code == 422
+
+
+def stored_trade(client: TestClient) -> dict[str, Any]:
+    # Read back from the database, like the PATCH response, so executed_at has the same form.
+    return client.get("/api/paper/trades").json()["items"][0]
+
+
+def test_changing_the_reason_changes_nothing_else(client):
+    order(client, reason="first")
+    before = stored_trade(client)
+    account_before = client.get("/api/paper/account").json()
+
+    response = patch_reason(client, before["id"], "  second thoughts  ")
+
+    assert response.status_code == 200
+    after = response.json()
+    assert after == {**before, "reason": "second thoughts"}
+    assert client.get("/api/paper/trades").json()["items"] == [after]
+    assert client.get("/api/paper/account").json() == account_before
+
+
+def test_changing_the_reason_ignores_other_fields(client):
+    order(client)
+    before = stored_trade(client)
+
+    response = client.patch(
+        f"/api/paper/trades/{before['id']}",
+        json={"reason": "why", "price": "1", "quantity": "1000", "cash_change": "1000000"},
+    )
+
+    assert response.status_code == 200
+    assert response.json() == {**before, "reason": "why"}
+
+
+def test_empty_reason_removes_it(client):
+    trade_id = order(client, reason="first").json()["trade"]["id"]
+
+    assert patch_reason(client, trade_id, "  ").json()["reason"] is None
+    assert patch_reason(client, trade_id, None).json()["reason"] is None
+
+
+def test_reason_of_an_unknown_trade_is_404(client):
+    response = patch_reason(client, 999, "why")
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "Trgovanje ne postoji"
+
+
+@pytest.mark.parametrize("body", [{}, {"reason": 5}, {"reason": ["x"]}])
+def test_invalid_reason_body_is_422(client, body):
+    trade_id = order(client).json()["trade"]["id"]
+
+    assert client.patch(f"/api/paper/trades/{trade_id}", json=body).status_code == 422
+
+
+async def test_limit_order_passes_its_reason_to_the_trade(client):
+    placed = place_limit(client, reason="  Waiting for 48k  ")
+    assert placed.json()["order"]["reason"] == "Waiting for 48k"
+    paper = app.dependency_overrides[get_paper_service]()
+    [stored] = paper.open_limit_orders("BTCEUR")
+
+    fill = await paper.fill_limit_order(stored)
+
+    assert fill is not None
+    assert fill.trade.reason == "Waiting for 48k"
+    assert client.get("/api/paper/trades").json()["items"][0]["reason"] == "Waiting for 48k"
+
+
+@pytest.mark.parametrize(
+    ("kind", "levels", "reason"),
+    [
+        ("stop_loss", {"stop_loss": "45000"}, "Stop-loss"),
+        ("take_profit", {"take_profit": "55000"}, "Take-profit"),
+    ],
+)
+async def test_exit_level_sell_gets_its_reason(client, kind, levels, reason):
+    order(client, reason="Buying the dip")
+    put_exits(client, **levels)
+    paper = app.dependency_overrides[get_paper_service]()
+
+    result = await paper.trigger_exit("BTCEUR", kind)
+
+    assert result is not None
+    assert result.trade.reason == reason
+    sell, buy = client.get("/api/paper/trades").json()["items"]
+    assert (sell["reason"], buy["reason"]) == (reason, "Buying the dip")
+
+
+def test_trade_reason_errors_match_documentation(client):
+    schema = client.get("/openapi.json").json()
+    paper = app.dependency_overrides[get_paper_service]()
+    trade_id = order(client).json()["trade"]["id"]
+
+    def send(target: int = trade_id, reason: Any = "why") -> Callable[[], Response]:
+        return lambda: patch_reason(client, target, reason)
+
+    def disabled() -> Response:
+        paper.settings.paper_trading_enabled = False
+        try:
+            return patch_reason(client, trade_id, "why")
+        finally:
+            paper.settings.paper_trading_enabled = True
+
+    assert_errors_match(
+        schema,
+        "patch",
+        "/api/paper/trades/{trade_id}",
+        [
+            (403, disabled),
+            (404, send(999)),
+            (422, send(reason="x" * 201)),
+            (429, over_limit(write_limiter, send())),
+        ],
+    )
+
+
+@pytest.mark.parametrize("settings", [Settings(_env_file=None, paper_trading_enabled=False)])
+def test_switched_off_server_rejects_reason_changes(client, settings):
+    assert patch_reason(client, 1, "why").status_code == 403

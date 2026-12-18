@@ -79,6 +79,9 @@ class Trade(Base):
     # Only for a sell: proceeds minus the cost basis of the sold quantity.
     realized_pnl: Mapped[Decimal | None] = mapped_column(DecimalString, default=None)
     cash_after: Mapped[Decimal] = mapped_column(DecimalString)
+    # Why the trade was made, in the user's words; None when empty. Unlike every other
+    # field it can be changed later.
+    reason: Mapped[str | None] = mapped_column(String(200), default=None)
     executed_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utc_now)
 
 
@@ -121,3 +124,5 @@ class LimitOrder(Base):
     filled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), default=None)
     trade_id: Mapped[int | None] = mapped_column(Integer, default=None)
+    # Moves to the trade when the order fills; None when empty.
+    reason: Mapped[str | None] = mapped_column(String(200), default=None)

@@ -68,6 +68,9 @@ MAX_OPEN_LIMIT_ORDERS = 20
 TOO_MANY_LIMIT_ORDERS = f"Najviše {MAX_OPEN_LIMIT_ORDERS} otvorenih limit naloga"
 LIMIT_ORDER_NOT_FOUND = "Limit nalog ne postoji"
 LIMIT_ORDER_NOT_OPEN = "Limit nalog više nije otvoren"
+TRADE_NOT_FOUND = "Trgovanje ne postoji"
+# The reason of an exit level's sell, so the history says why it happened.
+EXIT_REASONS: dict[OrderType, str] = {"stop_loss": "Stop-loss", "take_profit": "Take-profit"}
 STOP_LOSS_NOT_BELOW = "Stop-loss mora biti ispod trenutne cene ({price})"
 TAKE_PROFIT_NOT_ABOVE = "Take-profit mora biti iznad trenutne cene ({price})"
 # Limit price decimals while the pair's metadata is not loaded yet (SPEC 17.4).
@@ -87,6 +90,7 @@ class OrderRequest:
     amount_eur: Decimal | None = None
     quantity: Decimal | None = None
     all: bool = False
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -482,7 +486,10 @@ class PaperTradingService:
                     _release(stored, account, position)
                     quote = Quote(
                         request=OrderRequest(
-                            symbol=stored.symbol, side=_side(stored.side), quantity=stored.quantity
+                            symbol=stored.symbol,
+                            side=_side(stored.side),
+                            quantity=stored.quantity,
+                            reason=stored.reason,
                         ),
                         price=stored.limit_price,
                         price_source="limit",
@@ -543,6 +550,7 @@ class PaperTradingService:
             fee=fill.fee,
             reserved_eur=reserved_eur,
             status="open",
+            reason=request.reason,
         )
 
     def _check_price_decimals(self, symbol: str, price: Decimal, label: str = "Limit cena") -> None:
@@ -571,6 +579,21 @@ class PaperTradingService:
         query = query.order_by(LimitOrder.id.desc()).limit(limit)
         async with self.session_factory() as session:
             return list(await session.scalars(query))
+
+    # ---------- Trade reasons ----------
+
+    async def set_trade_reason(self, trade_id: int, reason: str | None) -> TradeOut:
+        """Changes only the reason of a trade; amounts, price and quantity stay as executed."""
+        self._require_enabled()
+        async with self.session_factory() as session, session.begin():
+            trade = await session.get(Trade, trade_id)
+            if trade is None or trade.account_id != ACCOUNT_ID:
+                raise OrderRejected(404, TRADE_NOT_FOUND)
+            trade.reason = reason
+            await session.flush()
+            result = TradeOut.model_validate(trade)
+        logger.info("Virtual trade %s reason changed", trade_id)
+        return result
 
     # ---------- Stop-loss and take-profit ----------
 
@@ -672,7 +695,9 @@ class PaperTradingService:
                     cancelled = await self._cancel_sell_limit_orders(
                         session, symbol, account, position
                     )
-                    request = OrderRequest(symbol=symbol, side="sell", all=True)
+                    request = OrderRequest(
+                        symbol=symbol, side="sell", all=True, reason=EXIT_REASONS[kind]
+                    )
                     quote = self._quote(request, account, position)
                     trade = await self._apply(session, quote, account, position, kind)
                     view = await self._account_view(session)
@@ -931,6 +956,7 @@ class PaperTradingService:
             cash_change=quote.cash_change,
             realized_pnl=quote.realized_pnl,
             cash_after=account.cash_balance,
+            reason=quote.request.reason,
         )
         session.add(trade)
         # Assigns trade.id and surfaces database errors while the transaction can still roll back.

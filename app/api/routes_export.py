@@ -57,6 +57,7 @@ PAPER_TRADE_COLUMNS = (
     "total_eur",
     "realized_pnl_eur",
     "order_type",
+    "reason",
 )
 
 TimeMs = Annotated[int, Query(ge=0, le=MAX_TIME_MS, description="UTC milliseconds, inclusive.")]
@@ -195,6 +196,7 @@ def paper_trade_row(trade: Trade) -> list[str]:
         decimal_text(abs(trade.cash_change)),
         decimal_text(trade.realized_pnl),
         trade.order_type,
+        safe_text(trade.reason or ""),
     ]
 
 
@@ -313,7 +315,8 @@ async def export_alerts(session: Session) -> StreamingResponse:
         "first; symbol, from_ms and to_ms are optional filters on the execution time "
         f"(inclusive). Columns: {', '.join(PAPER_TRADE_COLUMNS)}. total_eur is the cash paid "
         "for a buy or received for a sell, fee included; realized_pnl_eur is empty for a buy. "
-        f"Amounts are exact decimal strings. {RATE_LIMIT_NOTE}"
+        "reason is empty when none; one starting with =, +, - or @ gets a leading apostrophe "
+        f"so spreadsheets do not run it. Amounts are exact decimal strings. {RATE_LIMIT_NOTE}"
     ),
     responses={
         200: CSV_FILE,

@@ -3,7 +3,14 @@ from decimal import Decimal
 from typing import Annotated, Literal, Self
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    field_validator,
+    model_validator,
+)
 
 from app.api.dependencies import normalize_symbol
 from app.config import get_settings
@@ -15,6 +22,7 @@ Freshness = Literal["live", "stale", "no_data"]
 LimitOrderStatus = Literal["open", "filled", "cancelled"]
 OrderType = Literal["market", "limit", "stop_loss", "take_profit"]
 MAX_ORDER_VALUE = Decimal("1000000000")
+MAX_REASON_LENGTH = 200
 PRICE_SOURCE_DESCRIPTION = (
     "ask for a buy, bid for a sell; last when the pair has no bid/ask; limit for a limit order."
 )
@@ -42,6 +50,28 @@ Quantity = Annotated[
 ]
 
 
+def check_reason(value: str | None) -> str | None:
+    """Trims like the other notes; an empty reason is stored as None."""
+    if value is None:
+        return None
+    text = value.strip()
+    if len(text) > MAX_REASON_LENGTH:
+        raise ValueError(f"Reason must be at most {MAX_REASON_LENGTH} characters")
+    return text or None
+
+
+# The length is checked after stripping, so max_length is not set on the Field itself.
+Reason = Annotated[
+    str | None,
+    AfterValidator(check_reason),
+    Field(
+        description=f"Why, in your own words; at most {MAX_REASON_LENGTH} characters after "
+        "trimming; empty or null means none.",
+        examples=["Buying the dip after the news"],
+    ),
+]
+
+
 class VirtualModel(BaseModel):
     """Every paper response says it is virtual, so it is never mistaken for a real trade."""
 
@@ -63,6 +93,7 @@ class MarketOrderIn(BaseModel):
         default=None, description="Quantity to buy (fee on top) or to sell."
     )
     all: bool = Field(default=False, description="Sell only: sell the whole available quantity.")
+    reason: Reason = None
 
     @field_validator("symbol")
     @classmethod
@@ -127,6 +158,10 @@ class ExitsIn(BaseModel):
     )
 
 
+class TradeReasonIn(BaseModel):
+    reason: Reason
+
+
 class ResetIn(BaseModel):
     confirm: Literal[True] = Field(
         description="Must be true; positions and the whole history are deleted.",
@@ -165,6 +200,12 @@ class TradeOut(VirtualModel):
         description="Sell only: proceeds minus the cost of the sold quantity.", examples=[None]
     )
     cash_after: Decimal = Field(description="Cash balance after the trade.", examples=["9750.28"])
+    reason: str | None = Field(
+        default=None,
+        description="Why the trade was made; Stop-loss or Take-profit for an exit level's "
+        "sell; null when none.",
+        examples=["Buying the dip after the news"],
+    )
     executed_at: datetime = Field(
         description="When the trade was executed.", examples=["2026-12-13T10:15:00Z"]
     )
@@ -309,6 +350,11 @@ class LimitOrderOut(VirtualModel):
     filled_at: datetime | None = Field(description="When it was executed.", examples=[None])
     cancelled_at: datetime | None = Field(description="When it was cancelled.", examples=[None])
     trade_id: int | None = Field(description="The trade it produced, once filled.", examples=[None])
+    reason: str | None = Field(
+        default=None,
+        description="Why it was placed; moves to the trade on the fill; null when none.",
+        examples=[None],
+    )
 
 
 class LimitOrderResult(VirtualModel):

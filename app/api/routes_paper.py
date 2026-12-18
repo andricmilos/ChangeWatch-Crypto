@@ -25,6 +25,7 @@ from app.schemas.paper import (
     ResetIn,
     TradeList,
     TradeOut,
+    TradeReasonIn,
     TradeStats,
 )
 from app.services.paper_math import OrderRejected
@@ -32,6 +33,7 @@ from app.services.paper_trading_service import (
     LIMIT_ORDER_NOT_FOUND,
     LIMIT_ORDER_NOT_OPEN,
     MAX_OPEN_LIMIT_ORDERS,
+    TRADE_NOT_FOUND,
     TRADING_DISABLED,
     OrderRequest,
     PaperTradingService,
@@ -101,6 +103,7 @@ def to_request(payload: MarketOrderIn | LimitOrderIn) -> OrderRequest:
         amount_eur=payload.amount_eur,
         quantity=payload.quantity,
         all=payload.all,
+        reason=payload.reason,
     )
 
 
@@ -301,6 +304,28 @@ async def get_trades(
     )
     trades = await service.trades(normalized, limit, before_id)
     return TradeList(items=[TradeOut.model_validate(trade) for trade in trades])
+
+
+@router.patch(
+    "/trades/{trade_id}",
+    response_model=TradeOut,
+    dependencies=WriteGuards,
+    summary="Change a virtual trade's reason",
+    description=(
+        'Body {"reason": "..."}; empty or null removes it. Only the reason changes, never the '
+        f"quantity, price or amounts. {VIRTUAL_NOTE}"
+    ),
+    responses={
+        403: TRADING_FORBIDDEN,
+        404: error_response("No trade with this id.", TRADE_NOT_FOUND),
+        422: validation_or_error("The id is not an integer, or the reason is too long."),
+        429: RATE_LIMITED,
+    },
+)
+async def set_trade_reason(
+    trade_id: int, payload: TradeReasonIn, service: PaperService
+) -> TradeOut:
+    return await run(service.set_trade_reason(trade_id, payload.reason))
 
 
 @router.get(

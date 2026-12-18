@@ -37,6 +37,8 @@ const paperPanel = (() => {
   const SIDE_LABELS = { buy: "Kupovina", sell: "Prodaja" };
   const EXIT_LABELS = { stop_loss: "Stop-loss", take_profit: "Take-profit" };
   const TOAST_DURATION_MS = 10000;
+  const REASON_MAX_LENGTH = 200;
+  const REASON_TOO_LONG = `Razlog može imati najviše ${REASON_MAX_LENGTH} znakova.`;
   const LIMIT_HINTS = {
     buy: "Kupovina se izvršava po limit ceni kad prodajna cena (ask) padne na nju ili ispod.",
     sell: "Prodaja se izvršava po limit ceni kad kupovna cena (bid) poraste do nje ili iznad.",
@@ -53,6 +55,7 @@ const paperPanel = (() => {
     ["less than or equal", "Iznos može biti najviše 1.000.000.000."],
     ["valid decimal", "Unesi broj, npr. 250 ili 0,5."],
     ["Unsupported symbol", "Par nije podržan."],
+    ["Reason must be at most", REASON_TOO_LONG],
   ];
   const tradeTimeFormat = new Intl.DateTimeFormat(LOCALE, {
     dateStyle: "short",
@@ -82,6 +85,8 @@ const paperPanel = (() => {
     limitField: byId("paper-limit-field"),
     limitPrice: byId("paper-limit-price"),
     limitHint: byId("paper-limit-hint"),
+    reason: byId("paper-reason"),
+    reasonCount: byId("paper-reason-count"),
     available: byId("paper-available"),
     reservation: byId("paper-reservation"),
     submit: byId("paper-submit"),
@@ -166,6 +171,9 @@ const paperPanel = (() => {
     // The position whose stop-loss / take-profit form is open; null while it is closed.
     exitsSymbol: null,
     exitsBusy: false,
+    // The trade whose reason is being edited in the history, with the unsaved text; it
+    // survives re-renders of the table (a new trade arriving meanwhile).
+    reasonEdit: null,
   };
   // Called with every new account, e.g. so the chart can draw the exit levels.
   const accountListeners = [];
@@ -494,6 +502,8 @@ const paperPanel = (() => {
     if (!on) elements.form.hidden = true;
     renderAccount();
     renderLimitOrders();
+    // The history may have loaded first; its reason buttons depend on this.
+    renderTrades();
   }
 
   // ---------- Order form ----------
@@ -662,6 +672,23 @@ const paperPanel = (() => {
     return { value };
   }
 
+  // Counted like the server counts: code points, after trimming.
+  function reasonLength(text) {
+    return [...text.trim()].length;
+  }
+
+  function renderReasonCount() {
+    const length = reasonLength(elements.reason.value);
+    elements.reasonCount.textContent = `${length}/${REASON_MAX_LENGTH}`;
+    elements.reasonCount.classList.toggle("is-over", length > REASON_MAX_LENGTH);
+  }
+
+  // { reason } with the trimmed text ("" for none) or { error }.
+  function parseReason(raw) {
+    const reason = raw.trim();
+    return reasonLength(reason) > REASON_MAX_LENGTH ? { error: REASON_TOO_LONG } : { reason };
+  }
+
   // { body } or { error, field } with the input to focus.
   function orderBody(sellAll) {
     const symbol = currentSymbol();
@@ -697,6 +724,13 @@ const paperPanel = (() => {
     if (error) {
       showMessage(elements.formError, error);
       field.focus();
+      return;
+    }
+    // Checked before the preview, so "Potvrdi" is not the first to refuse it.
+    const reason = parseReason(elements.reason.value);
+    if (reason.error) {
+      showMessage(elements.formError, reason.error);
+      elements.reason.focus();
       return;
     }
     const version = state.formVersion;
@@ -754,7 +788,14 @@ const paperPanel = (() => {
 
   async function confirmOrder() {
     if (state.busy || state.pendingOrder === null) return;
-    const body = state.pendingOrder;
+    // The reason changes nothing in the preview, so it is read now, not when previewing.
+    const { reason, error } = parseReason(elements.reason.value);
+    if (error) {
+      showMessage(elements.formError, error);
+      elements.reason.focus();
+      return;
+    }
+    const body = { ...state.pendingOrder, reason };
     clearMessages();
     setBusy(true);
     const result = await send("/api/paper/orders/market", jsonRequest("POST", body));
@@ -765,6 +806,8 @@ const paperPanel = (() => {
       return;
     }
     elements.amount.value = "";
+    elements.reason.value = "";
+    renderReasonCount();
     showMessage(elements.formSuccess, tradeSummary(result.body.trade));
     applyAccount(result.body.account);
     addTrade(result.body.trade);
@@ -792,14 +835,25 @@ const paperPanel = (() => {
       field.focus();
       return;
     }
+    const { reason, error: reasonError } = parseReason(elements.reason.value);
+    if (reasonError) {
+      showMessage(elements.formError, reasonError);
+      elements.reason.focus();
+      return;
+    }
     setBusy(true);
-    const result = await send("/api/paper/limit-orders", jsonRequest("POST", body));
+    const result = await send(
+      "/api/paper/limit-orders",
+      jsonRequest("POST", { ...body, reason }),
+    );
     setBusy(false);
     if (result.error) {
       showMessage(elements.formError, result.error);
       return;
     }
     elements.amount.value = "";
+    elements.reason.value = "";
+    renderReasonCount();
     showMessage(elements.formSuccess, limitOrderSummary(result.body.order));
     applyAccount(result.body.account);
     applyLimitOrder(result.body.order);
@@ -872,6 +926,7 @@ const paperPanel = (() => {
       renderReservation();
     });
     elements.limitPrice.addEventListener("input", renderReservation);
+    elements.reason.addEventListener("input", renderReasonCount);
     elements.form.addEventListener("submit", (event) => {
       event.preventDefault();
       submitOrder(false);
@@ -882,6 +937,7 @@ const paperPanel = (() => {
       invalidatePreview();
       elements.amount.focus();
     });
+    renderReasonCount();
     renderForm();
   }
 
@@ -1136,6 +1192,7 @@ const paperPanel = (() => {
   function tradeRow(trade) {
     const symbol = trade.symbol;
     const row = document.createElement("tr");
+    row.dataset.tradeId = String(trade.id);
     const ms = parseUtc(trade.executed_at);
     const exit = EXIT_LABELS[trade.order_type];
     const sideText = exit ? `${SIDE_LABELS[trade.side]} (${exit})` : SIDE_LABELS[trade.side];
@@ -1148,15 +1205,144 @@ const paperPanel = (() => {
       cell(formatPrice(trade.price, false, symbol)),
       cell(formatEur(trade.fee)),
       signedCell(formatEur(trade.cash_change, true), trade.cash_change),
+      reasonCell(trade),
     );
     return row;
   }
 
+  // ---------- Trade reasons ----------
+
+  function reasonCell(trade) {
+    const td = cell("", "paper-reason-col");
+    if (state.reasonEdit?.id === trade.id) {
+      td.append(...reasonEditor());
+      return td;
+    }
+    const reason = trade.reason ?? "";
+    if (!enabled()) {
+      // Read-only server: the reason can still be read, not changed.
+      if (reason) {
+        const icon = document.createElement("span");
+        icon.textContent = "🗒";
+        icon.title = reason;
+        icon.setAttribute("aria-label", `Razlog: ${reason}`);
+        td.append(icon);
+      }
+      return td;
+    }
+    // Without a reason there is only a faint button (shown on hover) to add one later.
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = reason ? "paper-reason-button" : "paper-reason-button is-empty";
+    button.textContent = reason ? "🗒" : "+";
+    // title and aria-label are plain text properties, never parsed as HTML.
+    button.title = reason || "Dodaj razlog";
+    button.setAttribute("aria-label", reason ? `Razlog: ${reason}` : "Dodaj razlog");
+    button.addEventListener("click", () => openReasonEditor(trade));
+    td.append(button);
+    return td;
+  }
+
+  function reasonEditor() {
+    const edit = state.reasonEdit;
+    const input = document.createElement("input");
+    input.type = "text";
+    input.className = "paper-reason-input";
+    input.autocomplete = "off";
+    input.value = edit.draft;
+    input.disabled = edit.busy;
+    input.setAttribute("aria-label", "Razlog (Enter čuva, Escape odustaje)");
+    input.placeholder = "Enter čuva, Escape odustaje";
+    input.addEventListener("input", () => {
+      edit.draft = input.value;
+      edit.error = null;
+      error.hidden = true;
+    });
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        saveReason();
+      } else if (event.key === "Escape") {
+        event.preventDefault();
+        closeReasonEditor();
+      }
+    });
+    const error = document.createElement("p");
+    error.className = "note-error";
+    error.setAttribute("role", "alert");
+    showMessage(error, edit.error);
+    return [input, error];
+  }
+
+  function focusReasonEditor() {
+    const input = elements.tradesBody?.querySelector(".paper-reason-input");
+    if (!input || input.disabled) return;
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  }
+
+  function openReasonEditor(trade) {
+    state.reasonEdit = { id: trade.id, draft: trade.reason ?? "", busy: false, error: null };
+    renderTrades();
+    focusReasonEditor();
+  }
+
+  // Back to the trade's button, so the keyboard does not lose its place.
+  function focusReasonButton(id) {
+    elements.tradesBody
+      ?.querySelector(`tr[data-trade-id="${id}"] .paper-reason-button`)
+      ?.focus();
+  }
+
+  function closeReasonEditor() {
+    const id = state.reasonEdit?.id;
+    state.reasonEdit = null;
+    renderTrades();
+    focusReasonButton(id);
+  }
+
+  async function saveReason() {
+    const edit = state.reasonEdit;
+    if (edit === null || edit.busy) return;
+    const { reason, error } = parseReason(edit.draft);
+    if (error) {
+      edit.error = error;
+      renderTrades();
+      focusReasonEditor();
+      return;
+    }
+    edit.busy = true;
+    renderTrades();
+    const result = await send(
+      `/api/paper/trades/${edit.id}`,
+      jsonRequest("PATCH", { reason }),
+    );
+    // Closed meanwhile (Escape is not possible while busy, but a reset is).
+    if (state.reasonEdit !== edit) return;
+    edit.busy = false;
+    if (result.error) {
+      edit.error = result.error;
+      renderTrades();
+      focusReasonEditor();
+      return;
+    }
+    state.reasonEdit = null;
+    mergeTrades([result.body]);
+    focusReasonButton(edit.id);
+  }
+
   function renderTrades() {
     if (!elements.trades) return;
+    const editing = elements.tradesBody.contains(document.activeElement);
+    // The edited trade may have dropped out of the newest 50.
+    if (state.reasonEdit && !state.trades.some((t) => t.id === state.reasonEdit.id)) {
+      state.reasonEdit = null;
+    }
     elements.trades.hidden = state.trades.length === 0;
     elements.tradesEmpty.hidden = state.trades.length > 0;
     elements.tradesBody.replaceChildren(...state.trades.map(tradeRow));
+    // A new trade arriving while the reason is typed must not take the cursor away.
+    if (editing) focusReasonEditor();
   }
 
   async function loadTrades() {
