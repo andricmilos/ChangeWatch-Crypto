@@ -53,6 +53,7 @@ async def market_service(settings) -> MarketDataService:
             last_price=Decimal("49950"),
             bid_price=Decimal("49900"),
             ask_price=Decimal("50000"),
+            spread_percent=Decimal("0.200"),
             event_time=datetime.now(UTC),
         )
     )
@@ -156,6 +157,7 @@ def test_preview_does_not_change_the_account(client):
     assert body["virtual"] is True
     assert (body["price"], body["price_source"], body["quantity"]) == ("50000", "ask", "0.01998001")
     assert (body["fee"], body["cash_change"]) == ("1.00", "-1000.00")
+    assert (body["spread_percent"], body["high_spread"]) == ("0.200", False)
     account = client.get("/api/paper/account").json()
     assert account["cash_balance"] == "10000.00"
     assert client.get("/api/paper/trades").json() == {"virtual": True, "items": []}

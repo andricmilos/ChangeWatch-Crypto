@@ -49,7 +49,7 @@ from app.schemas.paper import (
 )
 from app.services import paper_math
 from app.services.converter import pick_price
-from app.services.exchange_client import ms_to_datetime
+from app.services.exchange_client import is_high_spread, ms_to_datetime
 from app.services.market_data_service import MarketDataService, MarketEvent
 from app.services.paper_math import BuyFill, OrderRejected, SellFill
 from app.services.precision_service import PrecisionService
@@ -299,6 +299,9 @@ class PaperTradingService:
             account = await self._load_account(session)
             position = await self._load_position(session, request.symbol)
             quote = self._quote(request, account, position)
+            # Read right after the quote, so the spread belongs to the same ticker.
+            ticker = self.market_service.ticker(request.symbol)
+        spread_pct = None if ticker is None else ticker.spread_percent
         return OrderPreview(
             symbol=request.symbol,
             side=request.side,
@@ -310,6 +313,8 @@ class PaperTradingService:
             cash_change=quote.cash_change,
             realized_pnl=quote.realized_pnl,
             cash_after=account.cash_balance + quote.cash_change,
+            spread_percent=spread_pct,
+            high_spread=is_high_spread(spread_pct, self.settings.spread_warning_percent),
         )
 
     async def execute(self, request: OrderRequest) -> MarketOrderResult:

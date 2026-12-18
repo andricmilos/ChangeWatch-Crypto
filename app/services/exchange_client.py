@@ -121,6 +121,11 @@ def spread_percent(bid: Decimal, ask: Decimal) -> Decimal:
     return ((ask - bid) / mid * 100).quantize(SPREAD_PERCENT_STEP, rounding=ROUND_HALF_UP)
 
 
+def is_high_spread(spread_pct: Decimal | None, warning_percent: Decimal) -> bool | None:
+    """True above SPREAD_WARNING_PERCENT; None when there is no spread to judge."""
+    return None if spread_pct is None else spread_pct > warning_percent
+
+
 def parse_ticker(data: dict[str, Any], allowed: set[str] | None = None) -> MarketTicker | None:
     symbol = data.get("s")
     if not isinstance(symbol, str) or (allowed is not None and symbol not in allowed):

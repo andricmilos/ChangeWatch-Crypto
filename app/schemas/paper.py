@@ -187,6 +187,15 @@ class OrderPreview(VirtualModel):
         description="Sell only: proceeds minus the cost of the sold quantity.", examples=[None]
     )
     cash_after: Decimal = Field(description="Cash balance afterwards.", examples=["9750.28"])
+    spread_percent: Decimal | None = Field(
+        description="Spread of the pair relative to the mid price, in percent (3 decimals); "
+        "null without bid/ask.",
+        examples=["0.014"],
+    )
+    high_spread: bool | None = Field(
+        description="True when the spread is above SPREAD_WARNING_PERCENT; null without bid/ask.",
+        examples=[False],
+    )
 
 
 class PositionView(VirtualModel):

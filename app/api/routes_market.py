@@ -14,7 +14,7 @@ from app.schemas.error import EXCHANGE_UNAVAILABLE, UNKNOWN_SYMBOL, validation_o
 from app.schemas.market import CandleOut, MarketMeta, MarketsResponse, MarketView
 from app.schemas.orderbook import OrderBookView
 from app.services.candle_service import CandleService
-from app.services.exchange_client import datetime_to_ms
+from app.services.exchange_client import datetime_to_ms, is_high_spread
 from app.services.market_data_service import MarketDataService
 from app.services.orderbook_service import OrderBookService
 from app.services.precision_service import PrecisionService
@@ -53,11 +53,7 @@ def to_market_view(market: dict[str, Any], spread_warning_percent: Decimal) -> M
             "ask_price": ticker.ask_price,
             "spread": ticker.spread,
             "spread_percent": ticker.spread_percent,
-            "high_spread": (
-                None
-                if ticker.spread_percent is None
-                else ticker.spread_percent > spread_warning_percent
-            ),
+            "high_spread": is_high_spread(ticker.spread_percent, spread_warning_percent),
         }
     )
 

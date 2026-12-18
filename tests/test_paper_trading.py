@@ -15,7 +15,7 @@ from app.database import Base
 from app.models import EquitySnapshot, LimitOrder, Position, Trade, VirtualAccount
 from app.schemas.market import MarketTicker
 from app.services import paper_trading_service
-from app.services.exchange_client import SymbolPrecision, to_display_symbol
+from app.services.exchange_client import SymbolPrecision, spread_percent, to_display_symbol
 from app.services.market_data_service import MarketDataService
 from app.services.paper_math import OrderRejected
 from app.services.paper_trading_service import OrderRequest, PaperTradingService
@@ -56,6 +56,8 @@ class Market:
             last_price=D(last or bid or ask or "0"),
             bid_price=None if bid is None else D(bid),
             ask_price=None if ask is None else D(ask),
+            # As parse_ticker does it: a spread only with both sides of the book.
+            spread_percent=None if bid is None or ask is None else spread_percent(D(bid), D(ask)),
             event_time=datetime.now(UTC) + timedelta(seconds=self.ticks),
         )
         await self.service.handle_ticker(ticker)
@@ -401,6 +403,34 @@ async def test_preview_changes_nothing(paper, market, session_factory, manager):
     account, positions, trades = await stored(session_factory)
     assert (account.cash_balance, positions, trades) == (D("10000"), [], 0)
     assert manager.messages == []
+
+
+@pytest.mark.parametrize(
+    ("bid", "ask", "spread", "high"),
+    [
+        ("49900", "50000", D("0.200"), False),
+        # Exactly at SPREAD_WARNING_PERCENT (0.5) is not above it, as in /api/markets.
+        ("9975", "10025", D("0.500"), False),
+        ("9900", "10000", D("1.005"), True),
+    ],
+)
+async def test_preview_reports_the_spread_against_the_warning_threshold(
+    paper, market, settings, bid, ask, spread, high
+):
+    await market.quote(bid=bid, ask=ask)
+
+    preview = await paper.preview(OrderRequest("BTCEUR", "buy", amount_eur=D("1000")))
+
+    assert settings.spread_warning_percent == D("0.5")
+    assert (preview.spread_percent, preview.high_spread) == (spread, high)
+
+
+async def test_preview_without_bid_and_ask_has_no_spread(paper, market):
+    await market.quote(last="50000")
+
+    preview = await paper.preview(OrderRequest("BTCEUR", "buy", amount_eur=D("1000")))
+
+    assert (preview.spread_percent, preview.high_spread) == (None, None)
 
 
 async def test_preview_runs_the_same_checks(paper, market):

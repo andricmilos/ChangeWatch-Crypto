@@ -727,7 +727,20 @@ const paperPanel = (() => {
     setCell(box, "total_label", buying ? "Ukupno za plaćanje" : "Priliv (posle naknade)");
     setCell(box, "total", formatEur(absolute(preview.cash_change)));
     setCell(box, "cash_after", formatEur(preview.cash_after));
+    renderSpreadWarning(box, preview);
     box.hidden = false;
+  }
+
+  // Only a warning: "Potvrdi" stays available. The percent is the server's, at preview time.
+  function renderSpreadWarning(box, preview) {
+    const warning = box.querySelector('[data-field="spread_warning"]');
+    const highSpread = preview.high_spread === true;
+    warning.hidden = !highSpread;
+    if (!highSpread) return;
+    const spread = formatSpreadPercent(preview.spread_percent);
+    warning.textContent =
+      `Spread je visok (${spread}). Kupovina i prodaja odmah posle nje izgubile bi ` +
+      `oko ${spread} vrednosti.`;
   }
 
   function tradeSummary(trade) {
