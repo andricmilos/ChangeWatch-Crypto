@@ -1513,6 +1513,33 @@ button.tag-chip[aria-pressed="true"] {
   cursor: pointer;
 }
 
+.alert-confirm {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--yellow);
+  border-radius: 6px;
+}
+
+.alert-confirm p {
+  margin: 0;
+}
+
+.alert-confirm-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.alert-confirm-actions button {
+  padding: 6px 10px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font: inherit;
+  cursor: pointer;
+}
+
 .panel-alerts h3 {
   margin: 16px 0 4px;
   font-size: 0.9rem;

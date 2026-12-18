@@ -60,7 +60,7 @@
     <section class="panel panel-alerts" aria-labelledby="pair-alerts-title">
       <h2 id="pair-alerts-title">Alerti za {{ pair.display_symbol }}</h2>
       <form class="alert-form" hx-post="/partials/alerts?pair={{ pair.symbol }}"
-            hx-target="#alerts-list">
+            hx-target="#alerts-list" data-display-symbol="{{ pair.display_symbol }}">
         <input type="hidden" name="symbol" value="{{ pair.symbol }}">
         <select name="condition" aria-label="Uslov" required>
           <option value="above">iznad</option>

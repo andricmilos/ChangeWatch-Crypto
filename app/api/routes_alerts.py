@@ -9,7 +9,7 @@ from pydantic import ValidationError
 from app.api.dependencies import get_alert_service, get_market_service, normalize_symbol
 from app.api.rate_limit import write_limiter
 from app.models import PriceAlert
-from app.schemas.alert import AlertCreate, AlertOut, AlertUpdate
+from app.schemas.alert import AlertCheckOut, AlertCreate, AlertOut, AlertUpdate
 from app.schemas.error import (
     RATE_LIMITED,
     UNKNOWN_SYMBOL,
@@ -122,6 +122,26 @@ async def create_alert(payload: AlertCreate, alert_service: Alerts) -> PriceAler
     if alert_service.active_count() >= MAX_ACTIVE_ALERTS:
         raise HTTPException(status_code=400, detail=TOO_MANY_ALERTS)
     return await alert_service.create(payload)
+
+
+@router.post(
+    "/check",
+    response_model=AlertCheckOut,
+    summary="Check a price alert before creating it",
+    description=(
+        "Takes the same body as creating an alert and tells whether its condition is already "
+        "met by the live price, i.e. whether it would fire right away. Creates nothing. "
+        "already_met is null when there is no fresh price."
+    ),
+    responses={
+        422: validation_error(
+            "Unsupported symbol, unknown condition, or a target price not greater than 0 "
+            "or with more than 8 decimals."
+        ),
+    },
+)
+async def check_alert(payload: AlertCreate, alert_service: Alerts) -> AlertCheckOut:
+    return alert_service.check(payload)
 
 
 @router.patch(

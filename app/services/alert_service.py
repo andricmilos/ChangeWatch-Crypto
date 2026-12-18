@@ -10,7 +10,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from app.models import PriceAlert
-from app.schemas.alert import AlertCreate, AlertOut, AlertUpdate
+from app.schemas.alert import AlertCheckOut, AlertCreate, AlertOut, AlertUpdate
 from app.schemas.market import MarketTicker
 from app.services.market_data_service import MarketDataService, MarketEvent
 from app.services.runtime_stats import RuntimeStats
@@ -111,6 +111,19 @@ class AlertService:
             await session.commit()
         await self.load_active()
         return alert
+
+    def check(self, payload: AlertCreate) -> AlertCheckOut:
+        """Whether an alert like this would fire right away; nothing is stored."""
+        ticker = self.market_service.ticker(payload.symbol)
+        freshness = self.market_service.freshness(payload.symbol)
+        price = None if ticker is None else ticker.last_price
+        # Same rule as handle_event: only a live price can say the alert would fire.
+        already_met = (
+            is_condition_met(payload.condition, price, payload.target_price)
+            if price is not None and freshness == "live"
+            else None
+        )
+        return AlertCheckOut(already_met=already_met, current_price=price, freshness=freshness)
 
     async def get(self, alert_id: int) -> PriceAlert | None:
         async with self.session_factory() as session:

@@ -594,6 +594,72 @@ async def test_list_without_new_parameters_is_unchanged(client, session_factory)
     assert fired_ids(client, active="false") == [disabled, fired]
 
 
+# ---------- Checking an alert before creating it ----------
+
+
+def check_alert(client, target: str, condition: str) -> dict[str, Any]:
+    response = client.post(
+        "/api/alerts/check",
+        json={"symbol": "BTCEUR", "target_price": target, "condition": condition},
+    )
+    assert response.status_code == 200
+    return response.json()
+
+
+@pytest.mark.parametrize(
+    ("target", "condition", "expected"),
+    [
+        ("60000", "above", True),
+        ("70120", "above", True),
+        ("80000", "above", False),
+        ("80000", "below", True),
+        ("70120", "below", True),
+        ("60000", "below", False),
+    ],
+)
+async def test_check_tells_whether_condition_is_already_met(
+    client, market_service, target, condition, expected
+):
+    await feed(market_service, make_ticker("70120"))
+
+    body = check_alert(client, target, condition)
+
+    assert body == {"already_met": expected, "current_price": "70120", "freshness": "live"}
+
+
+async def test_check_with_stale_price_is_null(client, market_service):
+    await feed(market_service, make_ticker("70120"))
+    market_service.client.last_message_at -= timedelta(seconds=60)
+
+    body = check_alert(client, "60000", "above")
+
+    assert body == {"already_met": None, "current_price": "70120", "freshness": "stale"}
+
+
+def test_check_without_market_data_is_null(client):
+    body = check_alert(client, "60000", "above")
+
+    assert body == {"already_met": None, "current_price": None, "freshness": "no_data"}
+
+
+async def test_check_creates_no_alert(client, market_service, alert_service):
+    await feed(market_service, make_ticker("70120"))
+
+    check_alert(client, "60000", "above")
+    check_alert(client, "80000", "above")
+
+    assert client.get("/api/alerts").json() == []
+    assert alert_service.active_count() == 0
+
+
+def test_check_rejects_invalid_alert(client):
+    response = client.post(
+        "/api/alerts/check", json={"symbol": "BTCEUR", "target_price": "0", "condition": "above"}
+    )
+
+    assert response.status_code == 422
+
+
 # ---------- HTMX partials ----------
 
 
