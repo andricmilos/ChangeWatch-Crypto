@@ -110,6 +110,13 @@ class EventQueueStatus(BaseModel):
     )
 
 
+class BackgroundTaskStatus(BaseModel):
+    name: str = Field(description="Name of the background task.", examples=["candle_cleanup"])
+    running: bool = Field(
+        description="false once the task has ended, e.g. after it failed.", examples=[True]
+    )
+
+
 class StatusResponse(BaseModel):
     started_at: datetime = Field(
         description="When the server started.", examples=["2026-10-21T12:00:00+00:00"]
@@ -123,3 +130,4 @@ class StatusResponse(BaseModel):
     database: DatabaseStats
     alerts: AlertStats
     event_queues: list[EventQueueStatus]
+    background_tasks: list[BackgroundTaskStatus]

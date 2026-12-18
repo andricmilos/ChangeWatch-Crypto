@@ -8,7 +8,6 @@ import asyncio
 import logging
 import time
 from collections.abc import Awaitable, Callable, Iterable
-from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import ROUND_HALF_UP, Decimal
@@ -48,6 +47,7 @@ from app.schemas.paper import (
     TradeStats,
 )
 from app.services import paper_math
+from app.services.background import BackgroundTasks
 from app.services.converter import pick_price
 from app.services.exchange_client import is_high_spread, ms_to_datetime
 from app.services.market_data_service import MarketDataService, MarketEvent
@@ -167,7 +167,6 @@ class PaperTradingService:
         # symbol -> exit levels of the positions that have any, for the same reason.
         self._exits: dict[str, ExitLevels] = {}
         self._valuation_due = asyncio.Event()
-        self._tasks: list[asyncio.Task[None]] = []
 
     @property
     def fee_rate(self) -> Decimal:
@@ -206,22 +205,13 @@ class PaperTradingService:
 
     # ---------- Background tasks ----------
 
-    def start(self) -> None:
-        """Starts the snapshot and live valuation loops; nothing runs while trading is off."""
-        if not self.settings.paper_trading_enabled or self._tasks:
+    def start(self, background: BackgroundTasks) -> None:
+        """Starts the snapshot and live valuation loops in `background`, which also stops
+        them; nothing runs while trading is off."""
+        if not self.settings.paper_trading_enabled:
             return
-        self._tasks = [
-            asyncio.create_task(self.run_snapshots(), name="paper_snapshots"),
-            asyncio.create_task(self.run_valuation_updates(), name="paper_valuation"),
-        ]
-
-    async def stop(self) -> None:
-        tasks, self._tasks = self._tasks, []
-        for task in tasks:
-            task.cancel()
-        for task in tasks:
-            with suppress(asyncio.CancelledError):
-                await task
+        background.start("paper_snapshots", self.run_snapshots())
+        background.start("paper_valuation", self.run_valuation_updates())
 
     async def handle_event(self, event: MarketEvent) -> None:
         """MarketDataService subscriber: a new price of a held pair makes a valuation due."""

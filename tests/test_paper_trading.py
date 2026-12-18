@@ -15,6 +15,7 @@ from app.database import Base
 from app.models import EquitySnapshot, LimitOrder, Position, Trade, VirtualAccount
 from app.schemas.market import MarketTicker
 from app.services import paper_trading_service
+from app.services.background import BackgroundTasks
 from app.services.exchange_client import SymbolPrecision, spread_percent, to_display_symbol
 from app.services.market_data_service import MarketDataService
 from app.services.paper_math import OrderRejected
@@ -608,6 +609,13 @@ def sleeper() -> ManualSleep:
 
 
 @pytest.fixture
+async def background() -> AsyncIterator[BackgroundTasks]:
+    tasks = BackgroundTasks()
+    yield tasks
+    await tasks.stop_all()
+
+
+@pytest.fixture
 async def timed_paper(
     session_factory, market_service, settings, precision, manager, clock, sleeper
 ):
@@ -615,8 +623,7 @@ async def timed_paper(
         session_factory, market_service, settings, precision, manager, clock=clock, sleep=sleeper
     )
     await service.ensure_account()
-    yield service
-    await service.stop()
+    return service
 
 
 def ticker_event(market_service: MarketDataService, symbol: str = "BTCEUR") -> dict[str, Any]:
@@ -628,11 +635,11 @@ def valuations(manager: RecordingManager) -> list[dict[str, Any]]:
 
 
 async def test_price_ticks_refresh_the_valuation_at_most_once_per_second(
-    timed_paper, market, market_service, manager, sleeper
+    timed_paper, background, market, market_service, manager, sleeper
 ):
     await timed_paper.buy("BTCEUR", amount_eur=D("1000"))
     manager.messages.clear()
-    timed_paper._tasks = [asyncio.create_task(timed_paper.run_valuation_updates())]
+    background.start("paper_valuation", timed_paper.run_valuation_updates())
 
     await market.quote(bid="51000", ask="51100")
     for _ in range(5):
@@ -653,8 +660,10 @@ async def test_price_ticks_refresh_the_valuation_at_most_once_per_second(
     assert valuations(manager)[0]["data"]["virtual"] is True
 
 
-async def test_ticks_without_a_held_pair_send_nothing(timed_paper, market, market_service, manager):
-    timed_paper._tasks = [asyncio.create_task(timed_paper.run_valuation_updates())]
+async def test_ticks_without_a_held_pair_send_nothing(
+    timed_paper, background, market, market_service, manager
+):
+    background.start("paper_valuation", timed_paper.run_valuation_updates())
     await timed_paper.handle_event(ticker_event(market_service))
     await timed_paper.buy("BTCEUR", amount_eur=D("1000"))
     await market.quote("ETHEUR", bid="2990", ask="3000")
@@ -666,10 +675,12 @@ async def test_ticks_without_a_held_pair_send_nothing(timed_paper, market, marke
     assert manager.messages == []
 
 
-async def test_no_valuation_after_selling_everything(timed_paper, market, market_service, manager):
+async def test_no_valuation_after_selling_everything(
+    timed_paper, background, market, market_service, manager
+):
     await timed_paper.buy("BTCEUR", amount_eur=D("1000"))
     await timed_paper.sell("BTCEUR", all=True)
-    timed_paper._tasks = [asyncio.create_task(timed_paper.run_valuation_updates())]
+    background.start("paper_valuation", timed_paper.run_valuation_updates())
     manager.messages.clear()
 
     await timed_paper.handle_event(ticker_event(market_service))
@@ -687,13 +698,15 @@ async def snapshots(session_factory) -> list[tuple[int, Decimal, Decimal]]:
         return [(s.time_ms, s.equity_eur, s.cash_eur) for s in rows]
 
 
-async def test_snapshot_every_five_minutes(timed_paper, market, session_factory, clock, sleeper):
+async def test_snapshot_every_five_minutes(
+    timed_paper, background, market, session_factory, clock, sleeper
+):
     await timed_paper.buy("BTCEUR", amount_eur=D("1000"))
     start = clock.ms
     async with session_factory() as session:
         await session.execute(sql_delete(EquitySnapshot))
         await session.commit()
-    timed_paper.start()
+    timed_paper.start(background)
 
     await eventually(lambda: sleeper.calls.count(300) == 1)
     clock.ms += 300_000
@@ -771,23 +784,21 @@ async def test_equity_history_in_a_period(timed_paper, session_factory, clock):
 # ---------- Background tasks ----------
 
 
-async def test_stop_cancels_the_background_tasks(timed_paper):
-    timed_paper.start()
-    tasks = list(timed_paper._tasks)
+async def test_start_registers_both_background_tasks(timed_paper, background):
+    timed_paper.start(background)
     await settle()
 
-    await timed_paper.stop()
-
-    assert len(tasks) == 2
-    assert all(task.cancelled() for task in tasks)
-    assert timed_paper._tasks == []
+    assert background.snapshot() == [
+        {"name": "paper_snapshots", "running": True},
+        {"name": "paper_valuation", "running": True},
+    ]
 
 
 @pytest.mark.parametrize("settings", [Settings(_env_file=None, paper_trading_enabled=False)])
-async def test_nothing_runs_while_trading_is_switched_off(timed_paper):
-    timed_paper.start()
+async def test_nothing_runs_while_trading_is_switched_off(timed_paper, background):
+    timed_paper.start(background)
 
-    assert timed_paper._tasks == []
+    assert background.snapshot() == []
 
 
 # ---------- Limit orders ----------

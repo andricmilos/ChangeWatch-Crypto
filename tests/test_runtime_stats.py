@@ -10,6 +10,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.api.dependencies import (
     get_alert_service,
+    get_background_tasks,
     get_connection_manager,
     get_market_service,
     get_orderbook_service,
@@ -20,6 +21,7 @@ from app.database import Base
 from app.main import app
 from app.schemas.alert import AlertCreate
 from app.services.alert_service import AlertService
+from app.services.background import BackgroundTasks
 from app.services.candle_service import CandleService
 from app.services.exchange_client import BinanceStreamClient, parse_kline
 from app.services.market_data_service import MarketDataService
@@ -258,6 +260,7 @@ def client(stats, market_service, manager, alert_service, monkeypatch):
         Settings(_env_file=None)
     )
     app.dependency_overrides[get_alert_service] = lambda: alert_service
+    app.dependency_overrides[get_background_tasks] = BackgroundTasks
     # No `with` block: the lifespan (real Binance client, real database) does not start.
     yield TestClient(app)
     app.dependency_overrides.clear()
@@ -280,6 +283,7 @@ def test_status_returns_expected_fields(client):
         "database",
         "alerts",
         "event_queues",
+        "background_tasks",
     }
     assert body["exchange"] == {
         "status": "stopped",
@@ -314,6 +318,7 @@ def test_status_returns_expected_fields(client):
     }
     assert body["alerts"] == {"active": 0, "triggered": 0}
     assert body["event_queues"] == []
+    assert body["background_tasks"] == []
 
 
 async def test_status_shows_each_event_queue(client, market_service):

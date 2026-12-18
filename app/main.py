@@ -1,7 +1,7 @@
 import asyncio
 import logging
 from collections.abc import AsyncIterator, Mapping
-from contextlib import asynccontextmanager, suppress
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Annotated, Any
 
@@ -40,6 +40,7 @@ from app.middleware import (
 from app.schemas.error import ErrorResponse
 from app.schemas.orderbook import OrderBookSnapshot
 from app.services.alert_service import AlertService
+from app.services.background import BackgroundTasks
 from app.services.candle_service import CandleService
 from app.services.converter import EUR, base_assets
 from app.services.exchange_client import (
@@ -76,6 +77,8 @@ def configure_logging(level: str) -> None:
         uvicorn_logger.propagate = True
 
 
+BACKGROUND_STOP_TIMEOUT_SECONDS = 10.0
+
 settings = get_settings()
 configure_logging(settings.log_level)
 logger = logging.getLogger(__name__)
@@ -93,7 +96,9 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     candle_service = CandleService(rest_client, SessionLocal, stats=stats)
     alert_service = AlertService(SessionLocal, service, manager, stats)
     await alert_service.load_active()
+    background = BackgroundTasks()
     app.state.runtime_stats = stats
+    app.state.background_tasks = background
     app.state.market_service = service
     app.state.orderbook_service = orderbook_service
     app.state.connection_manager = manager
@@ -116,18 +121,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     service.subscribe(candle_service.handle_event, name="candle_storage", policy="keep_all")
     service.subscribe(alert_service.handle_event, name="alerts", policy="keep_all")
     await service.start()
-    cleanup_task = asyncio.create_task(
-        candle_service.run_cleanup(get_settings().candle_retention_days)
+    background.start(
+        "candle_cleanup", candle_service.run_cleanup(get_settings().candle_retention_days)
     )
-    app.state.candle_cleanup_task = cleanup_task
     rest_fallback = RestFallbackPoller(
         service,
         lambda: rest_client.get_tickers(get_settings().supported_symbols),
         after_seconds=get_settings().rest_fallback_after_seconds,
         interval_seconds=get_settings().rest_fallback_interval_seconds,
     )
-    rest_fallback_task = asyncio.create_task(rest_fallback.run())
-    app.state.rest_fallback_task = rest_fallback_task
+    background.start("rest_fallback", rest_fallback.run())
     precision_service = PrecisionService(
         lambda: rest_client.get_exchange_info(get_settings().supported_symbols),
         get_settings().supported_symbols,
@@ -146,16 +149,12 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     )
     # "keep_all" too: a stop-loss must not miss the tick that crossed its level.
     service.subscribe(paper_service.handle_exit_event, name="paper_exits", policy="keep_all")
-    paper_service.start()
+    paper_service.start(background)
     # In the background: startup must not wait for Binance, and the decimals are optional.
-    precision_task = asyncio.create_task(precision_service.run())
+    background.start("precision", precision_service.run())
     yield
     # Cancelled before the REST client closes, so no request uses a closed client.
-    for task in (cleanup_task, rest_fallback_task, precision_task):
-        task.cancel()
-        with suppress(asyncio.CancelledError):
-            await task
-    await paper_service.stop()
+    await background.stop_all(timeout=BACKGROUND_STOP_TIMEOUT_SECONDS)
     # Stops the stream, then lets the subscriber queues drain (at most 5 s) before the
     # REST client and database they may still use go away.
     await service.stop()

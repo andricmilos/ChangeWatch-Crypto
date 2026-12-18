@@ -4,12 +4,14 @@ from fastapi import APIRouter, Depends
 
 from app.api.dependencies import (
     get_alert_service,
+    get_background_tasks,
     get_connection_manager,
     get_market_service,
     get_runtime_stats,
 )
 from app.schemas.status import StatusResponse
 from app.services.alert_service import AlertService
+from app.services.background import BackgroundTasks
 from app.services.market_data_service import MarketDataService
 from app.services.runtime_stats import RuntimeStats
 from app.websocket.manager import ConnectionManager
@@ -20,6 +22,7 @@ Stats = Annotated[RuntimeStats, Depends(get_runtime_stats)]
 MarketService = Annotated[MarketDataService, Depends(get_market_service)]
 Manager = Annotated[ConnectionManager, Depends(get_connection_manager)]
 Alerts = Annotated[AlertService, Depends(get_alert_service)]
+Background = Annotated[BackgroundTasks, Depends(get_background_tasks)]
 
 
 # The model documents the shape only (responses, not response_model): serializing through
@@ -29,12 +32,17 @@ Alerts = Annotated[AlertService, Depends(get_alert_service)]
     summary="Runtime diagnostics",
     description=(
         "Counters and states from memory: Binance connection, message rates, per-pair "
-        "freshness, connected browsers, database writes, alerts and event queues."
+        "freshness, connected browsers, database writes, alerts, event queues and background "
+        "tasks."
     ),
     responses={200: {"model": StatusResponse}},
 )
 async def get_status(
-    stats: Stats, service: MarketService, manager: Manager, alert_service: Alerts
+    stats: Stats,
+    service: MarketService,
+    manager: Manager,
+    alert_service: Alerts,
+    background: Background,
 ) -> dict[str, Any]:
     # Only counters and states from memory: no database query, no paths, no settings values.
     status = stats.snapshot()
@@ -49,4 +57,5 @@ async def get_status(
     status["browsers"]["connected"] = len(manager.active_connections)
     status["alerts"]["active"] = alert_service.active_count()
     status["event_queues"] = service.events.snapshot()
+    status["background_tasks"] = background.snapshot()
     return status

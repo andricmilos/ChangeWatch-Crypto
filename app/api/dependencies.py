@@ -4,6 +4,7 @@ from typing import TYPE_CHECKING
 from fastapi import HTTPException
 from fastapi.requests import HTTPConnection
 
+from app.services.background import BackgroundTasks
 from app.services.candle_service import CandleService
 from app.services.history_service import HistoryService
 from app.services.market_data_service import MarketDataService
@@ -51,6 +52,10 @@ def get_connection_manager(connection: HTTPConnection) -> ConnectionManager:
 
 def get_runtime_stats(connection: HTTPConnection) -> RuntimeStats:
     return connection.app.state.runtime_stats
+
+
+def get_background_tasks(connection: HTTPConnection) -> BackgroundTasks:
+    return connection.app.state.background_tasks
 
 
 def get_alert_service(connection: HTTPConnection) -> "AlertService":

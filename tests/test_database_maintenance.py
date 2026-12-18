@@ -204,7 +204,7 @@ async def test_lifespan_starts_cleanup_and_cancels_it_on_shutdown(monkeypatch, s
     test_app = FastAPI()
 
     async with main_module.lifespan(test_app):
-        task = test_app.state.candle_cleanup_task
+        [task] = [t for t in asyncio.all_tasks() if t.get_name() == "candle_cleanup"]
         await asyncio.sleep(0.05)
         assert not task.done()
         assert test_app.state.runtime_stats.last_cleanup_result == "ok"

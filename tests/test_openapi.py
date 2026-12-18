@@ -11,6 +11,7 @@ from sqlalchemy.pool import StaticPool
 
 from app.api.dependencies import (
     get_alert_service,
+    get_background_tasks,
     get_candle_service,
     get_connection_manager,
     get_history_service,
@@ -22,6 +23,7 @@ from app.config import Settings
 from app.database import Base, get_session
 from app.main import app
 from app.schemas.status import StatusResponse
+from app.services.background import BackgroundTasks
 from app.services.exchange_client import ExchangeUnavailableError
 from app.services.history_service import HistoryService
 from app.services.market_data_service import MarketDataService
@@ -89,6 +91,7 @@ def client(session_factory):
             get_candle_service: UnavailableCandles,
             get_history_service: UnavailableHistory,
             get_alert_service: FullAlertService,
+            get_background_tasks: BackgroundTasks,
             get_runtime_stats: lambda: stats,
             get_connection_manager: lambda: manager,
         }
