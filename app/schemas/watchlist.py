@@ -23,6 +23,27 @@ class WatchlistCreate(BaseModel):
             raise ValueError(f"Unsupported symbol: {value}") from exc
 
 
+class WatchlistOrder(BaseModel):
+    symbols: list[str] = Field(
+        description="Every pair on the watchlist, each once, in the new order.",
+        examples=[["ETHEUR", "BTCEUR"]],
+    )
+
+    @field_validator("symbols")
+    @classmethod
+    def symbols_supported_and_unique(cls, values: list[str]) -> list[str]:
+        supported = get_settings().supported_symbols
+        normalized = []
+        for value in values:
+            try:
+                normalized.append(normalize_symbol(value, supported))
+            except HTTPException as exc:
+                raise ValueError(f"Unsupported symbol: {value}") from exc
+        if len(set(normalized)) != len(normalized):
+            raise ValueError("Each pair may appear only once")
+        return normalized
+
+
 class WatchlistItemOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 

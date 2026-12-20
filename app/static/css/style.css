@@ -1471,6 +1471,41 @@ button.tag-chip[aria-pressed="true"] {
   font-variant-numeric: tabular-nums;
 }
 
+.watchlist-item[draggable="true"] {
+  cursor: grab;
+}
+
+.watchlist-item.is-dragging {
+  opacity: 0.5;
+}
+
+.watchlist-handle {
+  color: var(--muted);
+  user-select: none;
+}
+
+.watchlist-move {
+  align-self: center;
+  padding: 0 4px;
+  background: none;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  color: var(--muted);
+  line-height: 1.4;
+  cursor: pointer;
+}
+
+.watchlist-move:hover:not(:disabled),
+.watchlist-move:focus-visible {
+  color: var(--text);
+  border-color: var(--muted);
+}
+
+.watchlist-move:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
 .watchlist-empty {
   margin: 12px 0 0;
   color: var(--muted);

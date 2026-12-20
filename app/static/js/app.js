@@ -46,8 +46,15 @@ const state = {
   // symbol -> { market }
   markets: new Map(),
   selectedSymbol: null,
-  // Symbols in the order they were added; a Set keeps insertion order.
+  // Symbols in the user's order; a Set keeps insertion order.
   watchlist: new Set(),
+  // The last order the server confirmed; a failed reorder goes back to it.
+  confirmedWatchlistOrder: [],
+  // Symbol of the watchlist row being dragged, and whether it was dropped on the list.
+  dragSymbol: null,
+  dragDropped: false,
+  // A column header clicked while "Samo watchlist" is on wins over the watchlist order.
+  sortOverWatchlist: false,
   // Symbols with a POST/DELETE in flight, so a double click sends only one request.
   pendingStars: new Set(),
   // { key, direction: "desc" | "asc" } or null when the table keeps its original order.
@@ -244,10 +251,30 @@ function renderWatchlistPrice(symbol) {
   item.dataset.rendered = "true";
 }
 
-function createWatchlistItem(symbol) {
+function createMoveButton(symbol, step, index, count) {
+  const button = document.createElement("button");
+  button.type = "button";
+  button.className = "watchlist-move";
+  button.dataset.move = String(step);
+  button.textContent = step < 0 ? "↑" : "↓";
+  button.setAttribute(
+    "aria-label",
+    `Pomeri ${displaySymbol(symbol)} ${step < 0 ? "gore" : "dole"}`,
+  );
+  button.disabled = step < 0 ? index === 0 : index === count - 1;
+  return button;
+}
+
+function createWatchlistItem(symbol, index, symbols) {
   const item = document.createElement("li");
   item.className = "watchlist-item";
   item.dataset.symbol = symbol;
+  item.draggable = true;
+  const handle = document.createElement("span");
+  handle.className = "watchlist-handle";
+  handle.setAttribute("aria-hidden", "true");
+  handle.textContent = "⠿";
+  item.append(handle);
   for (const [className, field] of [
     ["pair", null],
     ["num", "last_price"],
@@ -263,7 +290,36 @@ function createWatchlistItem(symbol) {
     }
     item.append(cell);
   }
+  item.append(
+    createMoveButton(symbol, -1, index, symbols.length),
+    createMoveButton(symbol, 1, index, symbols.length),
+  );
   return item;
+}
+
+function renderedWatchlist() {
+  return [...state.watchlist].filter((symbol) => rows.has(symbol));
+}
+
+function withUnrendered(order) {
+  // Pairs the page has no row for are not shown, but the server still needs all of them.
+  return [...order, ...[...state.watchlist].filter((symbol) => !rows.has(symbol))];
+}
+
+function focusedMoveButton() {
+  const button = document.activeElement?.closest?.(".watchlist-move");
+  if (!button || !elements.watchlist.contains(button)) return null;
+  return { symbol: button.closest(".watchlist-item").dataset.symbol, move: button.dataset.move };
+}
+
+function restoreMoveFocus(focused) {
+  const item = focused && watchlistItem(focused.symbol);
+  if (!item) return;
+  // At the top or bottom the pressed arrow is disabled, so focus goes to the other one.
+  const button =
+    item.querySelector(`.watchlist-move[data-move="${focused.move}"]:not(:disabled)`) ??
+    item.querySelector(".watchlist-move:not(:disabled)");
+  button?.focus();
 }
 
 function renderWatchlist() {
@@ -280,15 +336,24 @@ function renderWatchlist() {
     row.classList.toggle("is-watched", watched);
   }
 
-  elements.watchlist.replaceChildren(
-    ...[...state.watchlist].filter((symbol) => rows.has(symbol)).map(createWatchlistItem),
-  );
-  for (const symbol of state.watchlist) {
-    renderWatchlistPrice(symbol);
-    watchlistItem(symbol)?.classList.toggle("is-stale", rowStatus(symbol) === "stale");
+  // A drag in progress owns the list; dragend renders it again.
+  if (state.dragSymbol === null) {
+    const focused = focusedMoveButton();
+    elements.watchlist.replaceChildren(...renderedWatchlist().map(createWatchlistItem));
+    for (const symbol of state.watchlist) {
+      renderWatchlistPrice(symbol);
+      watchlistItem(symbol)?.classList.toggle("is-stale", rowStatus(symbol) === "stale");
+    }
+    restoreMoveFocus(focused);
   }
   elements.watchlistEmpty.hidden = state.watchlist.size > 0;
+  if (watchlistOrdersTable()) applySort();
   applyFilter();
+}
+
+function setWatchlistFromServer(symbols) {
+  state.watchlist = new Set(symbols);
+  state.confirmedWatchlistOrder = [...symbols];
 }
 
 function showWatchlistError(message) {
@@ -301,7 +366,7 @@ async function loadWatchlist() {
     const response = await fetch("/api/watchlist");
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const items = await response.json();
-    state.watchlist = new Set(items.map((item) => item.symbol));
+    setWatchlistFromServer(items.map((item) => item.symbol));
     showWatchlistError(null);
   } catch (error) {
     console.error("Could not load the watchlist", error);
@@ -327,8 +392,13 @@ async function toggleWatch(symbol) {
     // 409 / 404 mean the server is already in the state we wanted (e.g. another tab).
     if (watched && (response.ok || response.status === 404)) {
       state.watchlist.delete(symbol);
+      state.confirmedWatchlistOrder = state.confirmedWatchlistOrder.filter((s) => s !== symbol);
     } else if (!watched && (response.ok || response.status === 409)) {
+      // The server puts a new pair at the end, as a Set does.
       state.watchlist.add(symbol);
+      if (!state.confirmedWatchlistOrder.includes(symbol)) {
+        state.confirmedWatchlistOrder.push(symbol);
+      }
     } else {
       throw new Error(`HTTP ${response.status}`);
     }
@@ -340,6 +410,117 @@ async function toggleWatch(symbol) {
     state.pendingStars.delete(symbol);
     renderWatchlist();
   }
+}
+
+// Reorders are sent one at a time, in the order the user made them.
+let watchlistOrderSaves = Promise.resolve();
+// Bumped when a reorder fails, so the reorders queued after it are dropped with it.
+let watchlistOrderGeneration = 0;
+
+function saveWatchlistOrder(order) {
+  const generation = watchlistOrderGeneration;
+  watchlistOrderSaves = watchlistOrderSaves.then(async () => {
+    if (generation !== watchlistOrderGeneration) return;
+    try {
+      const response = await fetch("/api/watchlist/order", {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ symbols: order }),
+      });
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      state.confirmedWatchlistOrder = [...order];
+      showWatchlistError(null);
+    } catch (error) {
+      console.error("Could not save the watchlist order", error);
+      watchlistOrderGeneration += 1;
+      state.watchlist = new Set(state.confirmedWatchlistOrder);
+      renderWatchlist();
+      showWatchlistError("Promena redosleda nije uspela; vraćen je prethodni redosled.");
+    }
+  });
+}
+
+function isCurrentWatchlistOrder(order) {
+  const current = [...state.watchlist];
+  return order.length === current.length && order.every((symbol, i) => symbol === current[i]);
+}
+
+function reorderWatchlist(renderedOrder) {
+  const order = withUnrendered(renderedOrder);
+  if (isCurrentWatchlistOrder(order)) {
+    renderWatchlist();
+    return;
+  }
+  state.watchlist = new Set(order);
+  renderWatchlist();
+  saveWatchlistOrder(order);
+}
+
+function moveWatchlistItem(symbol, step) {
+  const order = renderedWatchlist();
+  const from = order.indexOf(symbol);
+  const to = from + step;
+  if (from === -1 || to < 0 || to >= order.length) return;
+  [order[from], order[to]] = [order[to], order[from]];
+  reorderWatchlist(order);
+}
+
+function handleWatchlistUpdated(data) {
+  // Our own reorder comes back too; only a different order needs a render.
+  state.confirmedWatchlistOrder = [...data.symbols];
+  if (isCurrentWatchlistOrder(data.symbols)) return;
+  state.watchlist = new Set(data.symbols);
+  renderWatchlist();
+}
+
+function handleWatchlistClick(event) {
+  const button = event.target.closest(".watchlist-move");
+  if (!button) return;
+  moveWatchlistItem(button.closest(".watchlist-item").dataset.symbol, Number(button.dataset.move));
+}
+
+function handleWatchlistDragStart(event) {
+  const item = event.target.closest?.(".watchlist-item");
+  if (!item) return;
+  state.dragSymbol = item.dataset.symbol;
+  state.dragDropped = false;
+  event.dataTransfer.effectAllowed = "move";
+  // Firefox starts a drag only when some data is set.
+  event.dataTransfer.setData("text/plain", item.dataset.symbol);
+  item.classList.add("is-dragging");
+}
+
+function handleWatchlistDragOver(event) {
+  if (state.dragSymbol === null) return;
+  // Without preventDefault the list is not a drop target.
+  event.preventDefault();
+  event.dataTransfer.dropEffect = "move";
+  const target = event.target.closest?.(".watchlist-item");
+  const dragged = watchlistItem(state.dragSymbol);
+  if (!target || !dragged || target === dragged) return;
+  const { top, height } = target.getBoundingClientRect();
+  // The row moves live, so the list already shows where it will land.
+  if (event.clientY > top + height / 2) target.after(dragged);
+  else target.before(dragged);
+}
+
+function handleWatchlistDrop(event) {
+  if (state.dragSymbol === null) return;
+  event.preventDefault();
+  state.dragDropped = true;
+}
+
+function handleWatchlistDragEnd() {
+  if (state.dragSymbol === null) return;
+  const domOrder = [...elements.watchlist.querySelectorAll(".watchlist-item")].map(
+    (item) => item.dataset.symbol,
+  );
+  const dropped = state.dragDropped;
+  state.dragSymbol = null;
+  state.dragDropped = false;
+  // A cancelled drag (Escape, or dropped outside the list) puts the rows back.
+  if (dropped) reorderWatchlist(domOrder);
+  else renderWatchlist();
 }
 
 // ---------- Precision ----------
@@ -406,6 +587,9 @@ function handleMessage(message) {
     case "note_updated":
     case "note_deleted":
       chartPanel.handleNoteMessage(message);
+      break;
+    case "watchlist_updated":
+      handleWatchlistUpdated(message.data);
       break;
     case "alert_triggered":
       handleAlertTriggered(message.data);
@@ -476,24 +660,38 @@ function compareRows(symbolA, symbolB) {
   return direction === "desc" ? -result : result;
 }
 
+function watchlistOrdersTable() {
+  return elements.onlyWatchlist.checked && !state.sortOverWatchlist;
+}
+
+function tableOrder() {
+  if (watchlistOrdersTable()) {
+    // Rows off the watchlist are hidden by the filter; they keep their place after it.
+    const watched = renderedWatchlist();
+    return [...watched, ...[...rows.keys()].filter((symbol) => !state.watchlist.has(symbol))];
+  }
+  // Without a sort, the order the server rendered (rows keeps it).
+  return state.sort === null ? [...rows.keys()] : [...rows.keys()].sort(compareRows);
+}
+
 function applySort() {
   state.sortedAtMs = Date.now();
   state.sortDirty = false;
-  if (state.sort === null) return;
-  const sorted = [...rows.keys()].sort(compareRows);
   // append() moves existing rows, so their listeners and state stay intact.
-  elements.marketsBody.append(...sorted.map((symbol) => rows.get(symbol)));
+  elements.marketsBody.append(...tableOrder().map((symbol) => rows.get(symbol)));
 }
 
 function maybeResort() {
   if (state.sort === null || !state.sortDirty || state.pointerOverTable) return;
+  // The watchlist order does not depend on prices, so live data never reshuffles it.
+  if (watchlistOrdersTable()) return;
   if (Date.now() - state.sortedAtMs < RESORT_MIN_INTERVAL_MS) return;
   applySort();
 }
 
 function renderSortHeaders() {
   for (const button of elements.sortButtons) {
-    const active = state.sort?.key === button.dataset.sort;
+    const active = !watchlistOrdersTable() && state.sort?.key === button.dataset.sort;
     const ariaSort = !active
       ? "none"
       : state.sort.direction === "desc"
@@ -522,9 +720,18 @@ function saveSort() {
   }
 }
 
+function handleOnlyWatchlistChange() {
+  // A column sort chosen over the watchlist order lasts only until the filter is toggled.
+  state.sortOverWatchlist = false;
+  renderSortHeaders();
+  applySort();
+  applyFilter();
+}
+
 function changeSort(key) {
   const direction = state.sort?.key === key && state.sort.direction === "desc" ? "asc" : "desc";
   state.sort = { key, direction };
+  state.sortOverWatchlist = true;
   saveSort();
   renderSortHeaders();
   // A click is a deliberate choice, so it reorders right away even under the cursor.
@@ -588,10 +795,13 @@ function renderEmptyState() {
 
 function clearFilters() {
   elements.search.value = "";
+  const wasOnlyWatchlist = elements.onlyWatchlist.checked;
   elements.onlyWatchlist.checked = false;
   // Calls back into applyFilter() when a tag filter was active.
   pairMetaPanel.clearFilter();
-  applyFilter();
+  // The table leaves the watchlist order along with the filter.
+  if (wasOnlyWatchlist) handleOnlyWatchlistChange();
+  else applyFilter();
 }
 
 function isTypingTarget(target) {
@@ -673,7 +883,12 @@ elements.tableWrap.addEventListener("pointerenter", () => {
 elements.tableWrap.addEventListener("pointerleave", () => {
   state.pointerOverTable = false;
 });
-elements.onlyWatchlist.addEventListener("change", applyFilter);
+elements.onlyWatchlist.addEventListener("change", handleOnlyWatchlistChange);
+elements.watchlist.addEventListener("click", handleWatchlistClick);
+elements.watchlist.addEventListener("dragstart", handleWatchlistDragStart);
+elements.watchlist.addEventListener("dragover", handleWatchlistDragOver);
+elements.watchlist.addEventListener("drop", handleWatchlistDrop);
+elements.watchlist.addEventListener("dragend", handleWatchlistDragEnd);
 elements.marketsEmptyClear.addEventListener("click", clearFilters);
 for (const [symbol, row] of rows) {
   row.addEventListener("click", () => selectPair(symbol));

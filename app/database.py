@@ -2,7 +2,17 @@ from collections.abc import AsyncIterator
 from decimal import Decimal
 from pathlib import Path
 
-from sqlalchemy import Connection, String, TypeDecorator, event, inspect, text
+from sqlalchemy import (
+    Connection,
+    String,
+    TypeDecorator,
+    event,
+    func,
+    inspect,
+    select,
+    text,
+    update,
+)
 from sqlalchemy.engine import make_url
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
@@ -73,6 +83,7 @@ async def init_db() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(add_missing_columns)
+        await conn.run_sync(backfill_watchlist_positions)
 
 
 def add_missing_columns(connection: Connection) -> None:
@@ -95,6 +106,29 @@ def add_missing_columns(connection: Connection) -> None:
             connection.execute(
                 text(f'ALTER TABLE "{table.name}" ADD COLUMN "{column.name}" {column_type}')
             )
+
+
+def backfill_watchlist_positions(connection: Connection) -> None:
+    """Puts watchlist rows without a position after the ordered ones, oldest first.
+
+    Rows from before manual ordering have position NULL; running it again changes nothing.
+    """
+    # Imported here for the same reason as in init_db: models import Base from this module.
+    from app.models import WatchlistItem
+
+    last = connection.scalar(select(func.max(WatchlistItem.position)))
+    next_position = 0 if last is None else last + 1
+    unordered = connection.scalars(
+        select(WatchlistItem.id)
+        .where(WatchlistItem.position.is_(None))
+        .order_by(WatchlistItem.created_at, WatchlistItem.id)
+    ).all()
+    for offset, item_id in enumerate(unordered):
+        connection.execute(
+            update(WatchlistItem)
+            .where(WatchlistItem.id == item_id)
+            .values(position=next_position + offset)
+        )
 
 
 async def get_session() -> AsyncIterator[AsyncSession]:

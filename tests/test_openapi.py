@@ -254,6 +254,24 @@ def test_watchlist_errors_match_documentation(client, schema):
     )
 
 
+def test_watchlist_order_errors_match_documentation(client, schema):
+    assert client.post("/api/watchlist", json={"symbol": "BTCEUR"}).status_code == 201
+
+    def reorder(symbols: list[str]) -> Callable[[], Response]:
+        return lambda: client.put("/api/watchlist/order", json={"symbols": symbols})
+
+    assert_errors_match(
+        schema,
+        "put",
+        "/api/watchlist/order",
+        [
+            (422, reorder(["BTCEUR", "BTCEUR"])),
+            (422, reorder(["ETHEUR"])),
+            (429, over_limit(write_limiter, reorder(["BTCEUR"]))),
+        ],
+    )
+
+
 def test_alerts_errors_match_documentation(client, schema):
     body = {"symbol": "BTCEUR", "condition": "above", "target_price": "75000"}
     assert_errors_match(
