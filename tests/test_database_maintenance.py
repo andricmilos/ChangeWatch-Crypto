@@ -18,7 +18,7 @@ from sqlalchemy.pool import StaticPool
 
 import app.main as main_module
 from app.config import Settings
-from app.database import Base, add_missing_columns, enable_sqlite_pragmas
+from app.database import Base, add_missing_columns, add_missing_indexes, enable_sqlite_pragmas
 from app.models import Candle, PriceAlert, WatchlistItem
 from app.services.alert_service import AlertService
 from app.services.candle_service import CandleService
@@ -104,6 +104,34 @@ async def test_columns_added_to_a_model_later_are_added_to_an_existing_table(tmp
 
         columns = await conn.execute(text("SELECT name FROM pragma_table_info('paper_positions')"))
         assert {"stop_loss_price", "take_profit_price"} <= set(columns.scalars())
+    await engine.dispose()
+
+
+async def test_indexes_added_to_a_model_later_are_created_on_an_existing_table(tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'old.db'}")
+    async with engine.begin() as conn:
+        await conn.run_sync(Base.metadata.create_all)
+        # A database from before these indexes existed, with a row already in it.
+        await conn.execute(text("DROP INDEX ix_candles_open_time"))
+        await conn.execute(text("DROP INDEX ix_price_alerts_triggered_at"))
+        await conn.execute(
+            text(
+                "INSERT INTO price_alerts (symbol, target_price, condition, is_active, created_at) "
+                "VALUES ('BTCEUR', '1', 'above', 1, '2026-01-01 00:00:00')"
+            )
+        )
+
+        await conn.run_sync(add_missing_indexes)
+        # Running it again changes nothing.
+        await conn.run_sync(add_missing_indexes)
+
+        indexes = await conn.execute(
+            text("SELECT name FROM sqlite_master WHERE type = 'index' AND name LIKE 'ix_%'")
+        )
+        expected = {index.name for table in Base.metadata.sorted_tables for index in table.indexes}
+        assert set(indexes.scalars()) == expected
+        assert {"ix_candles_open_time", "ix_price_alerts_triggered_at"} <= expected
+        assert await conn.scalar(select(func.count()).select_from(PriceAlert)) == 1
     await engine.dispose()
 
 

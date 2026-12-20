@@ -1,7 +1,7 @@
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from sqlalchemy import Boolean, DateTime, String
+from sqlalchemy import Boolean, DateTime, Index, String
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database import Base, DecimalString
@@ -9,6 +9,8 @@ from app.database import Base, DecimalString
 
 class PriceAlert(Base):
     __tablename__ = "price_alerts"
+    # The fired-alert history is read by time range, oldest first, often without a pair.
+    __table_args__ = (Index("ix_price_alerts_triggered_at", "triggered_at"),)
 
     id: Mapped[int] = mapped_column(primary_key=True)
     symbol: Mapped[str] = mapped_column(String(20), index=True)

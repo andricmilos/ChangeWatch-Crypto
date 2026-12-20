@@ -83,6 +83,7 @@ async def init_db() -> None:
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(add_missing_columns)
+        await conn.run_sync(add_missing_indexes)
         await conn.run_sync(backfill_watchlist_positions)
 
 
@@ -106,6 +107,17 @@ def add_missing_columns(connection: Connection) -> None:
             connection.execute(
                 text(f'ALTER TABLE "{table.name}" ADD COLUMN "{column.name}" {column_type}')
             )
+
+
+def add_missing_indexes(connection: Connection) -> None:
+    """Creates model indexes that an existing table lacks; create_all only indexes new tables.
+
+    Unlike a missing column this needs no default: SQLite builds the index from the rows
+    already there, in one read of the table.
+    """
+    for table in Base.metadata.sorted_tables:
+        for index in table.indexes:
+            index.create(connection, checkfirst=True)
 
 
 def backfill_watchlist_positions(connection: Connection) -> None:
