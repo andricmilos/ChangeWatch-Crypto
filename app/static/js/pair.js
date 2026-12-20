@@ -230,6 +230,10 @@
       case "alert_triggered":
         handleAlertTriggered(message.data);
         break;
+      case "alert_expired":
+        // Moves the alert to "Istekli"; the chart only marks fired alerts.
+        if (message.data.symbol === symbol) reloadAlerts();
+        break;
       case "tags_updated":
       case "pair_meta_updated":
         pairMetaPanel.handleMessage(message);

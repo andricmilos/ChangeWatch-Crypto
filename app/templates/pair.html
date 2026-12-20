@@ -70,6 +70,16 @@
         <input name="target_price" type="text" inputmode="decimal"
                placeholder="Cena ({{ pair.quote_asset }})"
                aria-label="Ciljna cena u {{ pair.quote_asset }}" autocomplete="off" required>
+        <select name="expires_in" aria-label="Rok važenja">
+          <option value="">Bez roka</option>
+          <option value="24h">24 h</option>
+          <option value="7d">7 dana</option>
+          <option value="30d">30 dana</option>
+          <option value="date">Datum…</option>
+        </select>
+        {# alertcheck.js shows the picker for "Datum…" and turns the day into expires_at. #}
+        <input name="expires_on" type="date" aria-label="Važi do (datum)" hidden>
+        <input name="expires_at" type="hidden">
         <button type="submit">Dodaj alert</button>
       </form>
       <div id="alerts-list" hx-get="/partials/alerts?pair={{ pair.symbol }}" hx-trigger="load">

@@ -99,10 +99,41 @@
     });
   });
 
-  // A confirmation is about the values it was shown for; changing the form drops it.
+  // ---------- Deadline ----------
+
+  // The server allows at most a year; the last day offered stays a day short of it, so the
+  // end of that day in any time zone is still inside the year.
+  const LAST_DAY_OFFSET = 364;
+
+  function dayValue(date) {
+    const pad = (number) => String(number).padStart(2, "0");
+    return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
+  }
+
+  // "Datum…" shows the picker; the chosen day is sent as the end of that day in the
+  // browser's own time zone, since the server does not know it.
+  function syncDeadline(form) {
+    const picker = form.elements.expires_on;
+    const byDate = form.elements.expires_in.value === "date";
+    picker.hidden = !byDate;
+    picker.required = byDate;
+    form.elements.expires_at.value = "";
+    if (!byDate || !picker.value) return;
+    const [year, month, day] = picker.value.split("-").map(Number);
+    form.elements.expires_at.value = new Date(year, month - 1, day, 23, 59, 59).toISOString();
+  }
+
   for (const form of document.querySelectorAll(".alert-form")) {
+    // A confirmation is about the values it was shown for; changing the form drops it.
     for (const type of ["input", "change", "focusin"]) {
       form.addEventListener(type, () => hideConfirm(form));
     }
+    const today = new Date();
+    const lastDay = new Date(today);
+    lastDay.setDate(today.getDate() + LAST_DAY_OFFSET);
+    form.elements.expires_on.min = dayValue(today);
+    form.elements.expires_on.max = dayValue(lastDay);
+    form.addEventListener("change", () => syncDeadline(form));
+    syncDeadline(form);
   }
 })();

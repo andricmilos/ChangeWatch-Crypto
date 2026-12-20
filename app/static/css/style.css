@@ -1610,6 +1610,18 @@ button.tag-chip[aria-pressed="true"] {
   color: var(--yellow);
 }
 
+.alerts-expired .alert-item {
+  color: var(--muted);
+}
+
+.alert-badge {
+  padding: 0 6px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  font-size: 0.8rem;
+  color: var(--muted);
+}
+
 .alerts-empty,
 .alerts-error {
   margin: 4px 0 0;

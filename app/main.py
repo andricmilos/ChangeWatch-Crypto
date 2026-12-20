@@ -131,6 +131,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         interval_seconds=get_settings().rest_fallback_interval_seconds,
     )
     background.start("rest_fallback", rest_fallback.run())
+    background.start("alert_expiry", alert_service.run_expiry())
     precision_service = PrecisionService(
         lambda: rest_client.get_exchange_info(get_settings().supported_symbols),
         get_settings().supported_symbols,

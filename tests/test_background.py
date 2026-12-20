@@ -156,6 +156,7 @@ async def test_no_task_is_left_after_the_app_shuts_down(monkeypatch, session_fac
             for name in (
                 "candle_cleanup",
                 "rest_fallback",
+                "alert_expiry",
                 "paper_snapshots",
                 "paper_valuation",
                 "precision",

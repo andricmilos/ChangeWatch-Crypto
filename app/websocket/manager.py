@@ -7,6 +7,7 @@ Messages sent to the browser (prices are JSON strings, e.g. "72416.85"):
     {"type": "kline",    "data": { ...KlineUpdate... }}
     {"type": "status",   "data": {"connection_status": "reconnecting"}}
     {"type": "alert_triggered", "data": { ...AlertOut... }}
+    {"type": "alert_expired", "data": { ...AlertOut... }}
     {"type": "orderbook", "data": { ...OrderBookSnapshot... }}   (subscribed pair only)
     {"type": "error",    "data": {"detail": "Unknown symbol: XRPEUR"}}
 

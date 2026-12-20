@@ -17,7 +17,7 @@ from app.schemas.error import (
     validation_error,
     validation_or_error,
 )
-from app.services.alert_service import AlertService
+from app.services.alert_service import AlertExpiredError, AlertService
 from app.services.exchange_client import quote_asset, to_display_symbol
 from app.services.market_data_service import MarketDataService
 
@@ -29,12 +29,38 @@ templates.env.filters["display_symbol"] = to_display_symbol
 # Currency label next to prices, e.g. "75000 EUR"; empty for an unknown quote currency.
 templates.env.filters["quote_asset"] = lambda symbol: quote_asset(symbol) or ""
 
+
+def days_word(days: int) -> str:
+    # Serbian: 1, 21, 31 ... dan; everything else (2-4 included) dana.
+    return "dan" if days % 10 == 1 and days % 100 != 11 else "dana"
+
+
+def expires_in_text(expires_at: datetime, now: datetime | None = None) -> str:
+    """'Ističe za 3 dana' style countdown, rounded down to the largest whole unit."""
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=UTC)
+    left = expires_at - (now or datetime.now(UTC))
+    if left >= timedelta(days=1):
+        return f"Ističe za {left.days} {days_word(left.days)}"
+    if left >= timedelta(hours=1):
+        return f"Ističe za {left // timedelta(hours=1)} h"
+    if left >= timedelta(minutes=1):
+        return f"Ističe za {left // timedelta(minutes=1)} min"
+    return "Ističe za manje od minuta"
+
+
+templates.env.filters["expires_in"] = expires_in_text
+
 Alerts = Annotated[AlertService, Depends(get_alert_service)]
 MarketService = Annotated[MarketDataService, Depends(get_market_service)]
 RateLimited = [Depends(write_limiter)]
 
 MAX_ACTIVE_ALERTS = 50
 TOO_MANY_ALERTS = f"Najviše {MAX_ACTIVE_ALERTS} aktivnih alerta; obriši ili isključi neki"
+ALERT_EXPIRED = "Rok alerta je istekao; za ponovno uključivanje postavi novi rok ili ga obriši"
+INVALID_EXPIRY = "Neispravan rok: mora biti u budućnosti i najviše godinu dana unapred."
+# Choices of the alert form; "date" sends its own expires_at instead.
+EXPIRY_PRESETS = {"24h": timedelta(hours=24), "7d": timedelta(days=7), "30d": timedelta(days=30)}
 ALERT_NOT_FOUND = error_response("No alert with this id.", "Alert ne postoji")
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
@@ -112,8 +138,8 @@ async def list_alerts(
     responses={
         400: error_response(f"Already {MAX_ACTIVE_ALERTS} active alerts.", TOO_MANY_ALERTS),
         422: validation_error(
-            "Unsupported symbol, unknown condition, or a target price not greater than 0 "
-            "or with more than 8 decimals."
+            "Unsupported symbol, unknown condition, a target price not greater than 0 "
+            "or with more than 8 decimals, or expires_at not in the next year."
         ),
         429: RATE_LIMITED,
     },
@@ -150,17 +176,24 @@ async def check_alert(payload: AlertCreate, alert_service: Alerts) -> AlertCheck
     dependencies=RateLimited,
     summary="Update a price alert",
     description=(
-        "Turns an alert on or off or changes its target price. "
-        "Turning a fired alert back on clears triggered_at."
+        "Turns an alert on or off, changes its target price, or sets (expires_at) or removes "
+        "(expires_at: null) its deadline. Turning a fired alert back on clears triggered_at; "
+        "turning on an alert whose deadline has passed needs a new deadline or null."
     ),
     responses={
         404: ALERT_NOT_FOUND,
-        422: validation_error("Non-integer id or invalid target price."),
+        422: validation_or_error(
+            "Non-integer id, invalid target price, expires_at not in the next year, or "
+            "turning on an alert whose deadline has passed."
+        ),
         429: RATE_LIMITED,
     },
 )
 async def update_alert(alert_id: int, payload: AlertUpdate, alert_service: Alerts) -> PriceAlert:
-    alert = await alert_service.update(alert_id, payload)
+    try:
+        alert = await alert_service.update(alert_id, payload)
+    except AlertExpiredError:
+        raise HTTPException(status_code=422, detail=ALERT_EXPIRED) from None
     if alert is None:
         raise HTTPException(status_code=404, detail="Alert ne postoji")
     return alert
@@ -201,16 +234,15 @@ async def render_alerts_list(
     pair: str | None = None,
 ) -> HTMLResponse:
     alerts = await alert_service.list_alerts(symbol=pair)
-    triggered = [alert for alert in alerts if alert.triggered_at is not None]
+    triggered = [alert for alert in alerts if alert.status == "triggered"]
     if pair is not None:
         triggered.sort(key=lambda alert: alert.triggered_at or EPOCH, reverse=True)
         triggered = triggered[:PAIR_TRIGGERED_LIMIT]
     context = {
-        "active": [alert for alert in alerts if alert.is_active],
+        "active": [alert for alert in alerts if alert.status == "active"],
         "triggered": triggered,
-        "disabled": [
-            alert for alert in alerts if not alert.is_active and alert.triggered_at is None
-        ],
+        "disabled": [alert for alert in alerts if alert.status == "disabled"],
+        "expired": [alert for alert in alerts if alert.status == "expired"],
         "error": error,
         "pair": pair,
     }
@@ -232,12 +264,29 @@ async def create_alert_partial(
     symbol: Annotated[str, Form()],
     condition: Annotated[str, Form()],
     target_price: Annotated[str, Form()],
+    expires_in: Annotated[str, Form()] = "",
+    # Filled by alertcheck.js from the date picker: the end of that day in the browser's zone.
+    expires_at: Annotated[str, Form()] = "",
     pair: PairScope = None,
 ) -> HTMLResponse:
     scope = scope_symbol(pair, service)
+    preset = EXPIRY_PRESETS.get(expires_in)
+    deadline: datetime | str | None = None
+    if preset is not None:
+        deadline = datetime.now(UTC) + preset
+    elif expires_in == "date":
+        deadline = expires_at
+    elif expires_in:
+        return await render_alerts_list(request, alert_service, error=INVALID_EXPIRY, pair=scope)
     try:
-        payload = AlertCreate(symbol=symbol, condition=condition, target_price=target_price)
-    except ValidationError:
+        payload = AlertCreate(
+            symbol=symbol, condition=condition, target_price=target_price, expires_at=deadline
+        )
+    except ValidationError as exc:
+        if any(error["loc"][:1] == ("expires_at",) for error in exc.errors()):
+            return await render_alerts_list(
+                request, alert_service, error=INVALID_EXPIRY, pair=scope
+            )
         # Status 200 on purpose: htmx does not swap 4xx responses into the page by default,
         # and the message has to appear next to the form.
         return await render_alerts_list(
@@ -263,7 +312,10 @@ async def toggle_alert_partial(
     service: MarketService,
     pair: PairScope = None,
 ) -> HTMLResponse:
-    """Turns an active alert off, or an inactive one (off or fired) back on."""
+    """Turns an active alert off, or an inactive one (off, fired or expired) back on.
+
+    An alert whose deadline has passed comes back on without a deadline.
+    """
     scope = scope_symbol(pair, service)
     alert = await alert_service.get(alert_id)
     # An alert deleted meanwhile (e.g. in another tab) is simply missing from the fresh list.
@@ -272,7 +324,15 @@ async def toggle_alert_partial(
             return await render_alerts_list(
                 request, alert_service, error=TOO_MANY_ALERTS, pair=scope
             )
-        await alert_service.update(alert_id, AlertUpdate(is_active=not alert.is_active))
+        if alert.is_expired():
+            change = AlertUpdate(is_active=True, expires_at=None)
+        else:
+            change = AlertUpdate(is_active=not alert.is_active)
+        try:
+            await alert_service.update(alert_id, change)
+        except AlertExpiredError:
+            # The deadline passed between reading the alert and turning it on.
+            return await render_alerts_list(request, alert_service, error=ALERT_EXPIRED, pair=scope)
     return await render_alerts_list(request, alert_service, pair=scope)
 
 

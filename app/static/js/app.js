@@ -538,17 +538,31 @@ async function loadMarketMeta() {
 
 const TOAST_DURATION_MS = 10000;
 
-function showAlertToast(alert) {
-  const verb = alert.condition === "above" ? "je prešao" : "je pao ispod";
+function showToast(text) {
   const toast = document.createElement("div");
   toast.className = "toast";
   toast.setAttribute("role", "status");
-  // The quote currency comes from the pair itself: "BTC/EUR" -> "EUR".
-  const currency = alert.display_symbol.split("/")[1] ?? "";
-  const price = formatPrice(alert.target_price, false, alert.symbol);
-  toast.textContent = `${alert.display_symbol} ${verb} ${price} ${currency}`;
+  toast.textContent = text;
   document.getElementById("toasts").append(toast);
   setTimeout(() => toast.remove(), TOAST_DURATION_MS);
+}
+
+// Target price with its currency; the quote currency comes from the pair: "BTC/EUR" -> "EUR".
+function alertTarget(alert) {
+  const currency = alert.display_symbol.split("/")[1] ?? "";
+  return `${formatPrice(alert.target_price, false, alert.symbol)} ${currency}`;
+}
+
+function showAlertToast(alert) {
+  const verb = alert.condition === "above" ? "je prešao" : "je pao ispod";
+  showToast(`${alert.display_symbol} ${verb} ${alertTarget(alert)}`);
+}
+
+function handleAlertExpired(alert) {
+  const condition = alert.condition === "above" ? "iznad" : "ispod";
+  showToast(`Istekao alert: ${alert.display_symbol} ${condition} ${alertTarget(alert)}`);
+  // Reloading the server-rendered list moves the alert to "Istekli".
+  htmx.ajax("GET", "/partials/alerts", { target: "#alerts-list" });
 }
 
 function handleAlertTriggered(alert) {
@@ -593,6 +607,9 @@ function handleMessage(message) {
       break;
     case "alert_triggered":
       handleAlertTriggered(message.data);
+      break;
+    case "alert_expired":
+      handleAlertExpired(message.data);
       break;
     case "tags_updated":
     case "pair_meta_updated":

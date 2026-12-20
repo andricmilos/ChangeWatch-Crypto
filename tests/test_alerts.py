@@ -1,6 +1,6 @@
 import asyncio
 from collections.abc import AsyncIterator
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
 
@@ -11,6 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 from sqlalchemy.pool import StaticPool
 
 from app.api.dependencies import get_alert_service, get_market_service
+from app.api.routes_alerts import expires_in_text
 from app.config import Settings
 from app.database import Base
 from app.main import app
@@ -802,3 +803,373 @@ async def test_delete_through_partial(client, alert_service):
 def test_toggle_and_delete_of_missing_alert_just_render_the_list(client):
     assert client.post("/partials/alerts/999/toggle").status_code == 200
     assert client.delete("/partials/alerts/999").status_code == 200
+
+
+# ---------- Deadline (expires_at) ----------
+
+
+def in_future(**delta: float) -> str:
+    return (datetime.now(UTC) + timedelta(**delta)).isoformat()
+
+
+async def add_alert_expiring(
+    session_factory,
+    alert_service: AlertService,
+    expires_at: datetime,
+    is_active: bool = True,
+    triggered_at: datetime | None = None,
+) -> int:
+    """Stored directly, since the API rejects a deadline that has already passed."""
+    alert = PriceAlert(
+        symbol="BTCEUR",
+        target_price=Decimal("75000"),
+        condition="above",
+        is_active=is_active,
+        triggered_at=triggered_at,
+        triggered_price=None if triggered_at is None else Decimal("75010.5"),
+        expires_at=expires_at,
+    )
+    async with session_factory() as session:
+        session.add(alert)
+        await session.commit()
+    await alert_service.load_active()
+    return alert.id
+
+
+def expired_messages(manager: RecordingManager) -> list[dict[str, Any]]:
+    return [m for m in manager.messages if m["type"] == "alert_expired"]
+
+
+ALERT_BODY = {"symbol": "BTCEUR", "target_price": "75000", "condition": "above"}
+
+
+def test_create_alert_with_deadline(client):
+    response = client.post("/api/alerts", json={**ALERT_BODY, "expires_at": in_future(days=7)})
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["expires_at"].endswith("Z")
+    assert body["status"] == "active"
+
+
+def test_create_alert_without_deadline_never_expires(client):
+    body = client.post("/api/alerts", json=ALERT_BODY).json()
+
+    assert body["expires_at"] is None
+    assert body["status"] == "active"
+
+
+def test_deadline_in_another_zone_is_stored_in_utc(client):
+    deadline = (datetime.now(UTC) + timedelta(days=1)).replace(microsecond=0)
+    local = deadline.astimezone(timezone(timedelta(hours=2))).isoformat()
+
+    body = client.post("/api/alerts", json={**ALERT_BODY, "expires_at": local}).json()
+
+    assert datetime.fromisoformat(body["expires_at"]) == deadline
+
+
+@pytest.mark.parametrize(
+    "expires_at",
+    [
+        (datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+        (datetime.now(UTC) + timedelta(days=366)).isoformat(),
+        # Without a zone the moment is ambiguous.
+        (datetime.now(UTC) + timedelta(days=1)).replace(tzinfo=None).isoformat(),
+        "sutra",
+    ],
+    ids=["past", "over-a-year", "no-zone", "not-a-time"],
+)
+def test_invalid_deadline_returns_422(client, expires_at):
+    response = client.post("/api/alerts", json={**ALERT_BODY, "expires_at": expires_at})
+
+    assert response.status_code == 422
+    assert client.get("/api/alerts").json() == []
+
+
+def test_deadline_just_under_a_year_is_accepted(client):
+    response = client.post(
+        "/api/alerts", json={**ALERT_BODY, "expires_at": in_future(days=364, hours=23)}
+    )
+
+    assert response.status_code == 201
+
+
+async def test_expire_due_turns_off_expired_alert(alert_service, session_factory, manager, client):
+    expired_id = await add_alert_expiring(
+        session_factory, alert_service, datetime.now(UTC) - timedelta(seconds=1)
+    )
+    future_id = await add_alert_expiring(
+        session_factory, alert_service, datetime.now(UTC) + timedelta(hours=1)
+    )
+
+    expired = await alert_service.expire_due()
+
+    assert [alert.id for alert in expired] == [expired_id]
+    assert (await load_alert(session_factory, expired_id)).is_active is False
+    assert [a.id for a in alert_service.active_alerts("BTCEUR")] == [future_id]
+    [message] = expired_messages(manager)
+    assert message["data"]["id"] == expired_id
+    assert message["data"]["status"] == "expired"
+    statuses = {a["id"]: a["status"] for a in client.get("/api/alerts").json()}
+    assert statuses == {expired_id: "expired", future_id: "active"}
+
+
+async def test_expire_due_without_due_alerts_sends_nothing(alert_service, manager):
+    await create_alert(alert_service, "75000", "above")
+
+    assert await alert_service.expire_due() == []
+    assert manager.messages == []
+
+
+async def test_expired_alert_never_fires_even_before_the_task_runs(
+    alert_service, market_service, session_factory, manager
+):
+    alert_id = await add_alert_expiring(
+        session_factory, alert_service, datetime.now(UTC) - timedelta(seconds=1)
+    )
+
+    await feed(market_service, make_ticker("80000"))
+
+    assert triggered_messages(manager) == []
+    alert = await load_alert(session_factory, alert_id)
+    assert alert.triggered_at is None
+
+
+async def test_alert_with_future_deadline_still_fires(
+    alert_service, market_service, session_factory, manager
+):
+    await add_alert_expiring(session_factory, alert_service, datetime.now(UTC) + timedelta(hours=1))
+
+    await feed(market_service, make_ticker("80000"))
+
+    assert len(triggered_messages(manager)) == 1
+
+
+async def test_fired_alert_never_becomes_expired(
+    alert_service, market_service, session_factory, manager, client
+):
+    alert_id = await add_alert_expiring(
+        session_factory, alert_service, datetime.now(UTC) + timedelta(hours=1)
+    )
+    await feed(market_service, make_ticker("80000"))
+    # The deadline passes after the alert fired.
+    async with session_factory() as session:
+        alert = await session.get(PriceAlert, alert_id)
+        alert.expires_at = datetime.now(UTC) - timedelta(seconds=1)
+        await session.commit()
+
+    assert await alert_service.expire_due() == []
+    assert expired_messages(manager) == []
+    [body] = client.get("/api/alerts").json()
+    assert body["status"] == "triggered"
+
+
+async def test_run_expiry_expires_on_each_interval(alert_service, session_factory, manager):
+    await add_alert_expiring(
+        session_factory, alert_service, datetime.now(UTC) - timedelta(seconds=1)
+    )
+
+    task = asyncio.create_task(alert_service.run_expiry(interval_seconds=0.01))
+    try:
+        for _ in range(100):
+            if expired_messages(manager):
+                break
+            await asyncio.sleep(0.01)
+    finally:
+        task.cancel()
+
+    assert len(expired_messages(manager)) == 1
+
+
+def test_patch_changes_deadline(client, alert_service):
+    created = client.post("/api/alerts", json=ALERT_BODY).json()
+    deadline = in_future(days=3)
+
+    response = client.patch(f"/api/alerts/{created['id']}", json={"expires_at": deadline})
+
+    assert response.status_code == 200
+    assert datetime.fromisoformat(response.json()["expires_at"]) == datetime.fromisoformat(deadline)
+
+
+def test_patch_removes_deadline_with_null(client):
+    created = client.post(
+        "/api/alerts", json={**ALERT_BODY, "expires_at": in_future(days=3)}
+    ).json()
+
+    response = client.patch(f"/api/alerts/{created['id']}", json={"expires_at": None})
+
+    assert response.status_code == 200
+    assert response.json()["expires_at"] is None
+
+
+def test_patch_without_deadline_keeps_it(client):
+    created = client.post(
+        "/api/alerts", json={**ALERT_BODY, "expires_at": in_future(days=3)}
+    ).json()
+
+    response = client.patch(f"/api/alerts/{created['id']}", json={"target_price": "76000"})
+
+    assert response.json()["expires_at"] == created["expires_at"]
+
+
+def test_patch_rejects_past_deadline(client):
+    created = client.post("/api/alerts", json=ALERT_BODY).json()
+
+    response = client.patch(
+        f"/api/alerts/{created['id']}",
+        json={"expires_at": (datetime.now(UTC) - timedelta(hours=1)).isoformat()},
+    )
+
+    assert response.status_code == 422
+
+
+async def test_patch_cannot_reenable_expired_alert_without_new_deadline(
+    client, alert_service, session_factory
+):
+    alert_id = await add_alert_expiring(
+        session_factory, alert_service, datetime.now(UTC) - timedelta(seconds=1), is_active=False
+    )
+
+    response = client.patch(f"/api/alerts/{alert_id}", json={"is_active": True})
+
+    assert response.status_code == 422
+    assert "postavi novi rok" in response.json()["detail"]
+    assert (await load_alert(session_factory, alert_id)).is_active is False
+
+
+@pytest.mark.parametrize("deadline", [None, "future"], ids=["deadline-removed", "new-deadline"])
+async def test_patch_reenables_expired_alert_with_new_or_no_deadline(
+    client, alert_service, session_factory, market_service, manager, deadline
+):
+    alert_id = await add_alert_expiring(
+        session_factory, alert_service, datetime.now(UTC) - timedelta(seconds=1), is_active=False
+    )
+    expires_at = None if deadline is None else in_future(days=1)
+
+    response = client.patch(
+        f"/api/alerts/{alert_id}", json={"is_active": True, "expires_at": expires_at}
+    )
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "active"
+    await feed(market_service, make_ticker("80000"))
+    assert len(triggered_messages(manager)) == 1
+
+
+async def test_patch_cannot_reenable_fired_alert_past_its_deadline(
+    client, alert_service, session_factory
+):
+    alert_id = await add_alert_expiring(
+        session_factory,
+        alert_service,
+        datetime.now(UTC) - timedelta(seconds=1),
+        is_active=False,
+        triggered_at=START,
+    )
+
+    response = client.patch(f"/api/alerts/{alert_id}", json={"is_active": True})
+
+    assert response.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("expires_in", "delta"),
+    [("24h", timedelta(hours=24)), ("7d", timedelta(days=7)), ("30d", timedelta(days=30))],
+)
+def test_create_through_partial_with_preset_deadline(client, expires_in, delta):
+    before = datetime.now(UTC)
+
+    client.post(
+        "/partials/alerts",
+        data={
+            "symbol": "BTCEUR",
+            "condition": "above",
+            "target_price": "75000",
+            "expires_in": expires_in,
+        },
+    )
+
+    [alert] = client.get("/api/alerts").json()
+    expires_at = datetime.fromisoformat(alert["expires_at"])
+    assert before + delta <= expires_at <= datetime.now(UTC) + delta
+
+
+def test_create_through_partial_with_date(client):
+    deadline = in_future(days=10)
+
+    html = client.post(
+        "/partials/alerts",
+        data={
+            "symbol": "BTCEUR",
+            "condition": "above",
+            "target_price": "75000",
+            "expires_in": "date",
+            "expires_at": deadline,
+        },
+    ).text
+
+    assert "Ističe za 9 dana" in html or "Ističe za 10 dana" in html
+    [alert] = client.get("/api/alerts").json()
+    assert datetime.fromisoformat(alert["expires_at"]) == datetime.fromisoformat(deadline)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"expires_in": "date", "expires_at": ""},
+        {"expires_in": "date", "expires_at": "2020-01-01T00:00:00Z"},
+        {"expires_in": "5y"},
+    ],
+    ids=["date-missing", "date-in-past", "unknown-choice"],
+)
+def test_partial_with_invalid_deadline_shows_error(client, fields):
+    html = client.post(
+        "/partials/alerts",
+        data={"symbol": "BTCEUR", "condition": "above", "target_price": "75000", **fields},
+    ).text
+
+    assert "Neispravan rok" in html
+    assert client.get("/api/alerts").json() == []
+
+
+async def test_partial_lists_expired_alerts_separately(client, alert_service, session_factory):
+    alert_id = await add_alert_expiring(
+        session_factory, alert_service, datetime.now(UTC) - timedelta(seconds=1), is_active=False
+    )
+
+    html = client.get("/partials/alerts").text
+
+    assert "Istekli" in html
+    assert "Istekao" in html
+    assert "Uključi bez roka" in html
+    assert alert_ids_in(html) == [alert_id]
+
+
+async def test_toggle_through_partial_reenables_expired_alert_without_deadline(
+    client, alert_service, session_factory
+):
+    alert_id = await add_alert_expiring(
+        session_factory, alert_service, datetime.now(UTC) - timedelta(seconds=1), is_active=False
+    )
+
+    client.post(f"/partials/alerts/{alert_id}/toggle")
+
+    alert = await load_alert(session_factory, alert_id)
+    assert alert.is_active is True
+    assert alert.expires_at is None
+
+
+@pytest.mark.parametrize(
+    ("left", "text"),
+    [
+        (timedelta(days=3, hours=5), "Ističe za 3 dana"),
+        (timedelta(days=1), "Ističe za 1 dan"),
+        (timedelta(days=21), "Ističe za 21 dan"),
+        (timedelta(days=11), "Ističe za 11 dana"),
+        (timedelta(hours=5, minutes=59), "Ističe za 5 h"),
+        (timedelta(minutes=2), "Ističe za 2 min"),
+        (timedelta(seconds=30), "Ističe za manje od minuta"),
+    ],
+)
+def test_expires_in_text(left, text):
+    assert expires_in_text(START + left, now=START) == text

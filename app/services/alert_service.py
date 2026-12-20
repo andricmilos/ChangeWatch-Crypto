@@ -1,10 +1,11 @@
+import asyncio
 import logging
 from collections import defaultdict
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any, cast
 
-from sqlalchemy import select, update
+from sqlalchemy import or_, select, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
@@ -17,6 +18,12 @@ from app.services.runtime_stats import RuntimeStats
 from app.websocket.manager import ConnectionManager
 
 logger = logging.getLogger(__name__)
+
+EXPIRY_INTERVAL_SECONDS = 60.0
+
+
+class AlertExpiredError(Exception):
+    """Turning on an alert whose deadline has passed; it needs a new deadline or none."""
 
 
 def is_condition_met(condition: str, price: Decimal, target: Decimal) -> bool:
@@ -104,7 +111,10 @@ class AlertService:
 
     async def create(self, payload: AlertCreate) -> PriceAlert:
         alert = PriceAlert(
-            symbol=payload.symbol, target_price=payload.target_price, condition=payload.condition
+            symbol=payload.symbol,
+            target_price=payload.target_price,
+            condition=payload.condition,
+            expires_at=payload.expires_at,
         )
         async with self.session_factory() as session:
             session.add(alert)
@@ -136,6 +146,11 @@ class AlertService:
                 return None
             if payload.target_price is not None:
                 alert.target_price = payload.target_price
+            # fields_set tells "expires_at": null (remove the deadline) from a missing field.
+            if "expires_at" in payload.model_fields_set:
+                alert.expires_at = payload.expires_at
+            if payload.is_active and alert.is_expired():
+                raise AlertExpiredError(alert_id)
             if payload.is_active is not None:
                 if payload.is_active and not alert.is_active:
                     # Re-enabling starts over: the alert can fire again exactly once.
@@ -164,7 +179,11 @@ class AlertService:
         # A stale price (or none at all) must never fire an alert.
         if self.market_service.freshness(ticker.symbol) != "live":
             return
+        now = datetime.now(UTC)
         for alert in self.active_alerts(ticker.symbol):
+            # The expiry task may not have run yet; an expired alert must still never fire.
+            if alert.is_expired(now):
+                continue
             if is_condition_met(alert.condition, ticker.last_price, alert.target_price):
                 await self._trigger(alert, ticker.last_price)
 
@@ -175,11 +194,17 @@ class AlertService:
             return
         alerts.remove(alert)
 
-        # The database decides who fires it: only one UPDATE can see is_active = true.
+        # The database decides who fires it: only one UPDATE can see is_active = true, and
+        # the deadline check here keeps a concurrent PATCH from sneaking past is_expired().
+        now = datetime.now(UTC)
         statement = (
             update(PriceAlert)
-            .where(PriceAlert.id == alert.id, PriceAlert.is_active.is_(True))
-            .values(is_active=False, triggered_at=datetime.now(UTC), triggered_price=price)
+            .where(
+                PriceAlert.id == alert.id,
+                PriceAlert.is_active.is_(True),
+                or_(PriceAlert.expires_at.is_(None), PriceAlert.expires_at > now),
+            )
+            .values(is_active=False, triggered_at=now, triggered_price=price)
         )
         try:
             async with self.session_factory() as session:
@@ -206,3 +231,53 @@ class AlertService:
         )
         data = AlertOut.model_validate(triggered).model_dump(mode="json")
         await self.manager.broadcast({"type": "alert_triggered", "data": data})
+
+    async def expire_due(self) -> list[PriceAlert]:
+        """Turns off every active alert whose deadline has passed, in a single UPDATE."""
+        statement = (
+            update(PriceAlert)
+            .where(
+                PriceAlert.is_active.is_(True),
+                PriceAlert.expires_at.is_not(None),
+                PriceAlert.expires_at <= datetime.now(UTC),
+            )
+            .values(is_active=False)
+            .returning(PriceAlert)
+        )
+        try:
+            async with self.session_factory() as session:
+                expired = list(await session.scalars(statement))
+                await session.commit()
+        except SQLAlchemyError:
+            self.stats.record_db_write_error()
+            raise
+        if not expired:
+            return []
+
+        expired_ids = {alert.id for alert in expired}
+        self._active = {
+            symbol: remaining
+            for symbol, alerts in self._active.items()
+            if (remaining := [alert for alert in alerts if alert.id not in expired_ids])
+        }
+        for alert in expired:
+            logger.info(
+                "Alert %s expired: %s %s %s",
+                alert.id,
+                alert.symbol,
+                alert.condition,
+                alert.target_price,
+            )
+            data = AlertOut.model_validate(alert).model_dump(mode="json")
+            await self.manager.broadcast({"type": "alert_expired", "data": data})
+        return expired
+
+    async def run_expiry(self, interval_seconds: float = EXPIRY_INTERVAL_SECONDS) -> None:
+        """Background task: expire due alerts now and then every `interval_seconds`."""
+        while True:
+            # Any failure is logged and retried on the next run; the app keeps running.
+            try:
+                await self.expire_due()
+            except Exception:
+                logger.exception("Failed to expire due alerts")
+            await asyncio.sleep(interval_seconds)
